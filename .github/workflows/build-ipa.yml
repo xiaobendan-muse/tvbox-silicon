@@ -1,0 +1,128 @@
+# 映匣 tvbox-silicon 自改版线 · 第一步：原版（未打任何补丁）未签名 IPA 构建
+#
+# 用法：把本文件放进 fork 仓库的 .github/workflows/build-ipa.yml，
+# 在 Actions 页手动触发（workflow_dispatch，不设 push 触发，避免误烧时长）。
+# 产物：build/release-apple/<版本>/Yingxia-<版本>-ios.ipa（未签名，Payload zip 法），
+# 以 artifact 形式上传；装机前由大老板用自有证书（LCsign）签名。
+# 步骤依据见同目录 说明.md。
+
+name: Build unsigned iOS IPA (upstream, unmodified)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同一时间只跑一个构建，排队不取消（避免半路杀掉 OpenJDK 长构建）
+concurrency:
+  group: build-ipa
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build TVBox-iOS (Release, unsigned)
+    runs-on: macos-15
+    # GitHub 托管 runner 单 job 上限 360 分钟；OpenJDK 源码构建耗时未知，留足余量
+    timeout-minutes: 330
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 镜像默认 Xcode 是 16.4，另装有 26.x；上游维护者用现行 Xcode，
+      # 取镜像内最新稳定版。若与上游代码不合，回退改钉 '16.4'（见说明.md）。
+      - name: Select Xcode (latest stable on image)
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      # 镜像预装 JDK 只有 11/17/21/25，没有 19；build-java-host.sh 硬要求 JDK 19。
+      # setup-java 会导出 JAVA_HOME，脚本优先用 $JAVA_HOME，正好接上。
+      - name: Set up JDK 19 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '19'
+
+      # 镜像已预装 Homebrew 与 Maven 3.9.16；xcodegen、uv 未预装。
+      # 已装则跳过（brew list 判存），没装才 brew install。
+      - name: Install XcodeGen and uv (skip if present)
+        run: |
+          for tool in xcodegen uv; do
+            if brew list --versions "$tool" >/dev/null 2>&1; then
+              echo "$tool already installed: $(brew list --versions "$tool")"
+            else
+              brew install "$tool"
+            fi
+          done
+          xcodegen --version
+          uv --version
+          echo "JAVA_HOME=$JAVA_HOME"
+          "$JAVA_HOME/bin/java" -version
+          mvn -version | head -1
+
+      # 以下五个脚本是官方 DEVELOPMENT.md「Prepare the project」的原顺序。
+      - name: Build Java host (build/JavaHost)
+        run: Scripts/build-java-host.sh
+
+      - name: Build script host (build/ScriptHost)
+        run: Scripts/build-script-host.sh
+
+      - name: Build Python host (build/PythonHost)
+        run: Scripts/build-python-host.sh
+
+      - name: Build FFmpeg xcframework (Vendor/FFmpeg)
+        run: Scripts/build-apple-ffmpeg.sh
+
+      - name: Build libass xcframework (Vendor/LibASS)
+        run: Scripts/build-apple-libass.sh
+
+      # 设备构建必需（不在上面五步里）：TVBox-iOS 的 postBuildScript 硬校验
+      # build/AppleRuntime/iphoneos/lib/libTVAppleRuntime.a 并嵌入其 JavaHost。
+      # 本步内部会源码构建 OpenJDK mobile（最长的一环），且要求 build/JavaHost
+      # 已就绪（sync-apple-javahost.sh 从它拷），所以必须排在 Java host 之后。
+      - name: Package on-device runtime for iOS (build/AppleRuntime/iphoneos)
+        run: Scripts/package-apple-runtime.sh ios
+
+      # 设备端 CPython（BeeWare Python-Apple-support）：embed-apple-python.sh
+      # 在构建期嵌入 build/ApplePython/iphoneos；缺了也能构建，但装机后
+      # iOS 上没有 Python 源可用，故原版 IPA 必须带。
+      - name: Build on-device Python for iOS (build/ApplePython/iphoneos)
+        run: Scripts/build-apple-python.sh ios
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      # 关闭签名构建 Release。官方 Scripts/verify.sh 对 iOS 用的正是
+      # CODE_SIGNING_ALLOWED=NO + generic/platform=iOS，这里只多了 Release 配置。
+      # 构建期内 embed-node-mobile.sh 会自己调 fetch-node-mobile.sh 下载
+      # nodejs-mobile；Release 下下载失败会直接停构建（脚本原逻辑）。
+      - name: Build TVBox-iOS (Release, unsigned)
+        run: |
+          xcodebuild -project TVBox.xcodeproj -scheme TVBox-iOS \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData-ios \
+            CODE_SIGNING_ALLOWED=NO build
+
+      # Payload zip 法打未签名 IPA，路径与文件名对齐上游发布布局
+      # （Scripts/make-altstore-source.py 默认读 build/release-apple/<版本>/Yingxia-<版本>-ios.ipa）。
+      - name: Package unsigned IPA
+        run: |
+          VERSION="$(sed -n "s/.*MARKETING_VERSION: *'\([0-9.]*\)'.*/\1/p" project.yml | head -1)"
+          echo "Version: $VERSION"
+          APP="build/DerivedData-ios/Build/Products/Release-iphoneos/TVBox-iOS.app"
+          test -d "$APP"
+          OUT="build/release-apple/$VERSION"
+          mkdir -p "$OUT/Payload"
+          cp -R "$APP" "$OUT/Payload/"
+          (cd "$OUT" && zip -qry "Yingxia-$VERSION-ios.ipa" Payload)
+          ls -lh "$OUT/Yingxia-$VERSION-ios.ipa"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yingxia-ios-unsigned
+          path: build/release-apple/*/Yingxia-*-ios.ipa
+          if-no-files-found: error
+          retention-days: 14

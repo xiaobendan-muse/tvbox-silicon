@@ -2,6 +2,10 @@
 # Phase 1 build, not a claim of production readiness. See the plan's go/no-go gates.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Fork patch (xiaobendan-muse): GitHub's macOS runners ship no autoconf, and the OpenJDK build below
+# generates its configure script with it; the first CI run (2026-11-15) died on exactly that. Install
+# it when missing; machines that already have it (the author's Mac) are untouched.
+command -v autoconf >/dev/null 2>&1 || brew install autoconf
 ROOT="$PWD"
 WORK="$ROOT/build/apple-runtime"
 SOURCE="$WORK/openjdk-mobile"

@@ -55,14 +55,8 @@ jobs:
               brew install "$tool"
             fi
           done
-          # build-apple-python.sh ios 要求宿主 python3.14（字节码与库标签须与嵌入的
-          # CPython 3.14 对齐）；镜像不一定带，没装才 brew install。
-          if ! command -v python3.14 >/dev/null 2>&1; then
-            brew install python@3.14
-          fi
           xcodegen --version
           uv --version
-          python3.14 --version
           echo "JAVA_HOME=$JAVA_HOME"
           "$JAVA_HOME/bin/java" -version
           mvn -version | head -1
@@ -89,12 +83,6 @@ jobs:
       # 已就绪（sync-apple-javahost.sh 从它拷），所以必须排在 Java host 之后。
       - name: Package on-device runtime for iOS (build/AppleRuntime/iphoneos)
         run: Scripts/package-apple-runtime.sh ios
-
-      # package-apple-runtime.sh 只打包原生 JVM，不带 JavaHost；xcodebuild 的嵌入
-      # 步骤硬校验 AppleRuntime/iphoneos/Resources/JavaHost/host.jar，须从刚建好的
-      # build/JavaHost 同步过去（Scripts/testflight-upload.sh 用的正是这个顺序）。
-      - name: Sync Java host into on-device runtime
-        run: Scripts/sync-apple-javahost.sh iphoneos
 
       # 设备端 CPython（BeeWare Python-Apple-support）：embed-apple-python.sh
       # 在构建期嵌入 build/ApplePython/iphoneos；缺了也能构建，但装机后

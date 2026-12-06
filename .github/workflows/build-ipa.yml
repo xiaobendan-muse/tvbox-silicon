@@ -23,8 +23,10 @@ jobs:
   build:
     name: Build TVBox-iOS (Release, unsigned)
     # 2026-12-06 fork 改动：上游 HEAD 已用 iOS 27 SDK 独占 API，macos-15/26 镜像的
-    # Xcode 26.x 编不过；试 macOS 27 beta 镜像（自带 Xcode 27 beta）。
-    runs-on: macos-27
+    # Xcode 26.x 编不过；改用 macOS 27 镜像。注意该镜像的 GitHub 托管标签是
+    # xcode-27（不是 macos-27，后者无 runner 受理），2026-10 已 GA，
+    # 默认 Xcode 27.1、另装 27.0/27.2。
+    runs-on: xcode-27
     # GitHub 托管 runner 单 job 上限 360 分钟；OpenJDK 源码构建耗时未知，留足余量
     timeout-minutes: 330
     steps:

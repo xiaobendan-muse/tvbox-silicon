@@ -84,7 +84,7 @@ public actor SubtitleSearch {
         return last
     }
 
-    private func run(_ hint: SubtitleHint, sources: [SubtitleSearchSource], within limit: Double?, report: (SubtitleSearchProgress) -> Void) async {
+    private func run(_ hint: SubtitleHint, sources: [SubtitleSearchSource], within limit: Double?, report: @escaping (SubtitleSearchProgress) -> Void) async {
         var policy = self.policy
         if let limit { policy.perSource = limit; policy.total = limit }
         var progress = SubtitleSearchProgress()

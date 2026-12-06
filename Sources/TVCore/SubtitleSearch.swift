@@ -114,6 +114,14 @@ public actor SubtitleSearch {
 
         let deadline = ContinuousClock.now + .seconds(policy.total)
         let limits = policy
+        // Fork patch (xiaobendan-muse): Swift 6.2's region isolation rejects capturing this actor's
+        // `report` closure in the task-group body below, though the body runs on this same task and the
+        // closure is only ever called from here; box it as unchecked Sendable, same calls in same order.
+        final class ReportBox: @unchecked Sendable {
+            let report: (SubtitleSearchProgress) -> Void
+            init(_ report: @escaping (SubtitleSearchProgress) -> Void) { self.report = report }
+        }
+        let reportBox = ReportBox(report)
         await withTaskGroup(of: (SubtitleSearchSource, Result<[SubtitleCandidate], SubtitleProviderError>).self) { group in
             var queue = waiting.makeIterator()
             func next() -> Bool {
@@ -154,7 +162,7 @@ public actor SubtitleSearch {
                 _ = next()
                 progress.candidates = rank(found, sources: sources, hint: hint)
                 progress.finished = !progress.statuses.values.contains(.searching)
-                report(progress)
+                reportBox.report(progress)
             }
         }
         if !progress.finished {

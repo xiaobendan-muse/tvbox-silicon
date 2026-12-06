@@ -339,15 +339,19 @@ final class NovelHost: ScriptHostExtension, @unchecked Sendable {
             #if canImport(WebKit) && !os(tvOS)
             // The script thread waits while the main thread drives WebKit.
             let semaphore = DispatchSemaphore(value: 0)
-            nonisolated(unsafe) var reply = ""
+            // Fork patch (xiaobendan-muse): Swift 6.2's region isolation rejects writing the captured
+            // nonisolated(unsafe) var from the @MainActor closure below, though the semaphore orders the
+            // write before the read; carry the string in an unchecked-Sendable box instead, same hand-off.
+            final class ReplyBox: @unchecked Sendable { var value = "" }
+            let replyBox = ReplyBox()
             Task { @MainActor in
                 let options = (try? JSONSerialization.jsonObject(with: Data(argument.utf8))) as? [String: Any] ?? [:]
                 let answer = await NovelWebView.run(options)
-                reply = (try? JSONSerialization.data(withJSONObject: answer)).map { String(decoding: $0, as: UTF8.self) } ?? #"{"failed":"The web view failed."}"#
+                replyBox.value = (try? JSONSerialization.data(withJSONObject: answer)).map { String(decoding: $0, as: UTF8.self) } ?? #"{"failed":"The web view failed."}"#
                 semaphore.signal()
             }
             semaphore.wait()
-            return .some(reply)
+            return .some(replyBox.value)
             #else
             return .some(#"{"failed":"This source checks for a web browser, which Apple TV doesn't have. Read it on iPhone, iPad or Mac."}"#)
             #endif

@@ -239,9 +239,14 @@ public struct MusicOnlineTTMLSource: Sendable {
 
     private func cacheKey(_ track: MusicTrack, platform: MusicPlatform?) -> String {
         let ids = track.ids.sorted { $0.key.rawValue < $1.key.rawValue }.flatMap { [$0.key.rawValue, $0.value] }
-        let values = [settings.template.isEmpty ? Self.api : settings.template, platform?.rawValue ?? "", track.title,
-                      track.album ?? "", track.tags.sorted().map(\.rawValue).joined(separator: ","), String(track.artists.count)]
-            + track.artists.sorted() + [String(ids.count)] + ids
+        // Fork patch (xiaobendan-muse): the one-shot concatenation this replaces exceeds the Swift 6.2
+        // type checker's solver limits in a Release build (Xcode 26.3, CI); same values, assembled in steps.
+        let tags = track.tags.sorted().map(\.rawValue).joined(separator: ",")
+        var values: [String] = [settings.template.isEmpty ? Self.api : settings.template, platform?.rawValue ?? "",
+                                track.title, track.album ?? "", tags, String(track.artists.count)]
+        values += track.artists.sorted()
+        values += [String(ids.count)]
+        values += ids
         return values.map { "\($0.utf8.count):\($0)" }.joined()
     }
 

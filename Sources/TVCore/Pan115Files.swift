@@ -192,7 +192,12 @@ enum M115 {
     }
 
     static func derive(_ seed: [UInt8], _ size: Int) -> [UInt8] {
-        (0..<size).map { (seed[$0] &+ table[size * $0]) ^ table[size * (size - $0 - 1)] }
+        // Fork patch (xiaobendan-muse): typed steps for the Swift 6.2 type checker (see SMB1.md4).
+        (0..<size).map { i -> UInt8 in
+            let mixed: UInt8 = seed[i] &+ table[size * i]
+            let mask: UInt8 = table[size * (size - i - 1)]
+            return mixed ^ mask
+        }
     }
 
     /// XOR with `key` repeated, restarting it after the first `count % 4` bytes.

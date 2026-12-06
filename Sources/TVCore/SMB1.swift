@@ -645,7 +645,17 @@ enum NTLMCrypto {
         var a: UInt32 = 0x6745_2301, b: UInt32 = 0xEFCD_AB89, c: UInt32 = 0x98BA_DCFE, d: UInt32 = 0x1032_5476
         func rotate(_ x: UInt32, _ n: UInt32) -> UInt32 { x << n | x >> (32 - n) }
         for chunk in stride(from: 0, to: message.count, by: 64) {
-            let x = (0..<16).map { k in (0..<4).reduce(UInt32(0)) { $0 | UInt32(message[chunk + k * 4 + $1]) << (8 * UInt32($1)) } }
+            // Fork patch (xiaobendan-muse): the nested map/reduce this replaces exceeds the Swift 6.2
+            // type checker's solver limits in a Release build (Xcode 26.3, CI); same words, built in steps.
+            var x: [UInt32] = []
+            x.reserveCapacity(16)
+            for k in 0..<16 {
+                var word: UInt32 = 0
+                for j in 0..<4 {
+                    word |= UInt32(message[chunk + k * 4 + j]) << (8 * UInt32(j))
+                }
+                x.append(word)
+            }
             let (aa, bb, cc, dd) = (a, b, c, d)
             for k in 0..<16 {
                 let f = (b & c) | (~b & d)

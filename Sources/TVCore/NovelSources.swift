@@ -5,6 +5,8 @@ public struct NovelSourceList: Codable, Hashable, Sendable, Identifiable {
     public var address: URL
     public var count: Int
     public var updated: Date
+    /// The viewer's name for it (#1099); nil shows `NovelSources.title(of:)` of the address.
+    public var name: String? = nil
     public var id: URL { address }
 }
 
@@ -14,31 +16,36 @@ public final class NovelSources: @unchecked Sendable {
     public static let shared = NovelSources()
     /// Posted on the main queue when lists or switches change.
     public static let changedNotification = Notification.Name("NovelSources.changed")
+    /// Posted on the main queue whenever the lists, names or switches are saved, renames included, for iCloud sync.
+    public static let savedNotification = Notification.Name("NovelSources.saved")
 
-    private let lock = NSLock()
-    private var listed: [NovelSourceList]
-    private var sourcesByList: [URL: [NovelSource]] = [:]
+    let lock = NSLock()
+    var listed: [NovelSourceList]
+    var sourcesByList: [URL: [NovelSource]] = [:]
     /// The viewer's own on/off choices, over the list's `enabled`.
-    private var switches: [String: Bool]
+    var switches: [String: Bool]
     /// Lists a page of lists offered (see `NovelSourceIndex`), for Book Sources to add one by one.
     private var offered: [NovelSourceOffer]
-    private static var listsFile: URL { NovelLibrary.root.appendingPathComponent("lists.json") }
-    private static var switchesFile: URL { NovelLibrary.root.appendingPathComponent("switches.json") }
-    private static var offersFile: URL { NovelLibrary.root.appendingPathComponent("offers.json") }
-    private static var folder: URL { NovelLibrary.root.appendingPathComponent("Lists", isDirectory: true) }
-    private static func file(_ url: URL) -> URL { folder.appendingPathComponent(PluginChecksum.sha256(Data(url.absoluteString.utf8)) + ".json") }
+    let root: URL
+    private var listsFile: URL { root.appendingPathComponent("lists.json") }
+    private var switchesFile: URL { root.appendingPathComponent("switches.json") }
+    private var offersFile: URL { root.appendingPathComponent("offers.json") }
+    private var folder: URL { root.appendingPathComponent("Lists", isDirectory: true) }
+    func file(_ url: URL) -> URL { folder.appendingPathComponent(PluginChecksum.sha256(Data(url.absoluteString.utf8)) + ".json") }
 
-    init() {
-        listed = (try? JSONDecoder().decode([NovelSourceList].self, from: Data(contentsOf: Self.listsFile))) ?? []
-        switches = (try? JSONDecoder().decode([String: Bool].self, from: Data(contentsOf: Self.switchesFile))) ?? [:]
-        offered = (try? JSONDecoder().decode([NovelSourceOffer].self, from: Data(contentsOf: Self.offersFile))) ?? []
+    /// `root` is the Novels section's folder; tests pass their own.
+    init(root: URL = NovelLibrary.root) {
+        self.root = root
+        listed = (try? JSONDecoder().decode([NovelSourceList].self, from: Data(contentsOf: root.appendingPathComponent("lists.json")))) ?? []
+        switches = (try? JSONDecoder().decode([String: Bool].self, from: Data(contentsOf: root.appendingPathComponent("switches.json")))) ?? [:]
+        offered = (try? JSONDecoder().decode([NovelSourceOffer].self, from: Data(contentsOf: root.appendingPathComponent("offers.json")))) ?? []
         // A complete list is 20 MB of JSON and takes a second or more to read on Apple TV, so the saved lists load off
         // the main thread; views fill in on `changedNotification`, and lookups that need a source wait (`loaded()`).
-        let saved = listed.map(\.address)
+        let saved = listed.map(\.address), files = Dictionary(saved.map { ($0, file($0)) }, uniquingKeysWith: { first, _ in first })
         loading = Task.detached(priority: .userInitiated) { [weak self] in
             var read: [URL: [NovelSource]] = [:]
             for address in saved {
-                if let data = try? Data(contentsOf: Self.file(address)) { read[address] = NovelSource.list(from: data) ?? [] }
+                if let file = files[address], let data = try? Data(contentsOf: file) { read[address] = NovelSource.list(from: data) ?? [] }
             }
             guard let self else { return }
             self.lock.withLock {
@@ -80,16 +87,18 @@ public final class NovelSources: @unchecked Sendable {
 
     // MARK: Lists
 
-    /// Adds (or replaces) a list from data already downloaded from `address`. Throws when it isn't one.
+    /// Adds (or replaces) a list from data already downloaded from `address`. Throws when it isn't one. A list added again
+    /// keeps the name the viewer gave it, unless `name` gives another.
     @discardableResult
-    public func add(_ address: URL, data: Data) throws -> NovelSourceList {
+    public func add(_ address: URL, data: Data, name: String? = nil) throws -> NovelSourceList {
         guard let sources = NovelSource.list(from: data), !sources.isEmpty else {
             throw TVError.unsupported(L10n.text("This address is not a Legado book source list."))
         }
-        try FileManager.default.createDirectory(at: Self.folder, withIntermediateDirectories: true)
-        try data.write(to: Self.file(address), options: .atomic)
-        let list = NovelSourceList(address: address, count: sources.count, updated: Date())
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try data.write(to: file(address), options: .atomic)
+        var list = NovelSourceList(address: address, count: sources.count, updated: Date(), name: Self.cleaned(name))
         lock.withLock {
+            if list.name == nil { list.name = listed.first { $0.address == address }?.name }
             sourcesByList[address] = sources
             if let index = listed.firstIndex(where: { $0.address == address }) { listed[index] = list } else { listed.append(list) }
             save()
@@ -109,9 +118,24 @@ public final class NovelSources: @unchecked Sendable {
 
     /// Downloads a list again.
     @discardableResult
-    public func refresh(_ address: URL) async throws -> NovelSourceList {
+    public func refresh(_ address: URL, name: String? = nil) async throws -> NovelSourceList {
         let (data, _) = try await HTTPClient().get(address, headers: ["User-Agent": HTTPClient.subscriptionUserAgent], limit: HTTPClient.subscriptionLimit)
-        return try add(address, data: data)
+        return try add(address, data: data, name: name)
+    }
+
+    /// Names a list (#1099); an empty name goes back to the one its address gives. Only the list's row changes, so no
+    /// `changedNotification`, which would make the Novels section work out every source again.
+    public func rename(_ address: URL, to name: String) {
+        lock.withLock {
+            guard let index = listed.firstIndex(where: { $0.address == address }), listed[index].name != Self.cleaned(name) else { return }
+            listed[index].name = Self.cleaned(name)
+            save()
+        }
+    }
+
+    private static func cleaned(_ name: String?) -> String? {
+        guard let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return trimmed
     }
 
     public func remove(_ address: URL) {
@@ -120,22 +144,27 @@ public final class NovelSources: @unchecked Sendable {
             sourcesByList[address] = nil
             save()
         }
-        try? FileManager.default.removeItem(at: Self.file(address))
+        try? FileManager.default.removeItem(at: file(address))
         changed()
     }
 
-    private func save() {
-        try? FileManager.default.createDirectory(at: NovelLibrary.root, withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(listed) { try? data.write(to: Self.listsFile, options: .atomic) }
-        if let data = try? JSONEncoder().encode(switches) { try? data.write(to: Self.switchesFile, options: .atomic) }
-        if let data = try? JSONEncoder().encode(offered) { try? data.write(to: Self.offersFile, options: .atomic) }
+    /// Writes the lists; callers hold `lock`.
+    func save() {
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(listed) { try? data.write(to: listsFile, options: .atomic) }
+        if let data = try? JSONEncoder().encode(switches) { try? data.write(to: switchesFile, options: .atomic) }
+        if let data = try? JSONEncoder().encode(offered) { try? data.write(to: offersFile, options: .atomic) }
+        DispatchQueue.main.async { NotificationCenter.default.post(name: Self.savedNotification, object: nil) }
     }
 
-    private func changed() {
+    func changed() {
         DispatchQueue.main.async { NotificationCenter.default.post(name: Self.changedNotification, object: nil) }
     }
 
-    /// A list's name for rows: its file name, or its host.
+    /// A list's name for rows: the one the viewer gave it, else what its address gives.
+    public static func title(of list: NovelSourceList) -> String { list.name ?? title(of: list.address) }
+
+    /// A list's name from its address: its file name, or its host.
     public static func title(of url: URL) -> String {
         let name = url.deletingPathExtension().lastPathComponent
         if !name.isEmpty, name != "/", name.count <= 40 { return (url.host().map { $0 + " · " } ?? "") + name }

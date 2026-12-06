@@ -1,4 +1,3 @@
-#if !os(tvOS)
 import ImageIO
 import SwiftUI
 import TVCore
@@ -10,22 +9,55 @@ import UIKit
 #endif
 
 // MARK: App icons
-// Settings › App Icon on iPhone, iPad and Mac. iPhone and iPad switch to an alternate icon that ships in the app
-// (Config/iOS/Assets.xcassets/AppIcon-<name>); the Mac has no alternate icons, so it draws the chosen one, or a
-// picture of the viewer's own, as its Dock icon while it runs. The artwork of each icon, for the picker and the Dock,
+// Settings › App Icon. iPhone and iPad switch to an alternate icon that ships in the app
+// (Config/iOS/Assets.xcassets/AppIcon-<name>), Apple TV to its wide version (Config/tvOS/Assets.xcassets, from
+// Design/make-tvos-icon.swift); the Mac has no alternate icons, so it draws the chosen one, or a
+// picture of the viewer's own, as its Dock icon while it runs, and sets it on the app itself for when it's closed. The artwork of each icon, for the picker and the Dock,
 // is AppIconArt-<name> in Config/AppIcons.xcassets. All of them come from Design/make-app-icons.swift.
 
-/// An icon the app ships with. Classic is the app's own; the rest are alternates.
+/// An icon the app ships with. Pocket (MediaPocketPurple) is the app's own, Black Gold the Yingxia Pro app's; the rest are
+/// alternates. Black Gold and Pink are for Pro members.
 enum AppIconChoice: String, CaseIterable, Identifiable {
     // Keep in step with ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES (project.yml) and Design/make-app-icons.swift.
+    case pocket = "MediaPocketPurple", grayPocket = "MediaPocketGray", layers = "MediaLayers", play = "PlayTriangle"
+    case seal = "SealMusic", shiba = "ShibaManga", cat = "CatCinema", friends = "AnimalTrio"
+    case panda = "Panda", arc = "Arc"
     case classic = "Classic", aurora = "Aurora", porcelain = "Porcelain", obsidian = "Obsidian", azure = "Azure"
     case daybreak = "Daybreak", iris = "Iris", lagoon = "Lagoon", roseQuartz = "RoseQuartz", citrus = "Citrus", cosmic = "Cosmic"
+    case blackGold = "BlackGold", pink = "Pink"
 
-    static let standard = AppIconChoice.classic
+    /// The app's own icon: Pocket, except in the Yingxia Pro app, which is built with Black Gold as its own
+    /// (YINGXIA_APP_ICON, Scripts/testflight-upload.sh) and has Pocket among its alternates.
+    static let standard: AppIconChoice = {
+        #if os(iOS)
+        let icons = Bundle.main.object(forInfoDictionaryKey: "CFBundleIcons") as? [String: Any]
+        let name = (icons?["CFBundlePrimaryIcon"] as? [String: Any])?["CFBundleIconName"] as? String
+        if let name, name.hasPrefix("AppIcon-"), let choice = AppIconChoice(rawValue: String(name.dropFirst("AppIcon-".count))) {
+            return choice
+        }
+        #endif
+        return .pocket
+    }()
+
+    /// Only Pro members can pick it, unless it's the app's own.
+    var proOnly: Bool { (self == .blackGold || self == .pink) && self != .standard }
+
+    /// The order the picker shows them in: the app's own first.
+    static var ordered: [AppIconChoice] { [standard] + allCases.filter { $0 != standard } }
     var id: String { rawValue }
 
     var title: String {
         switch self {
+        case .pocket: L10n.text("Pocket")
+        case .grayPocket: L10n.text("Gray Pocket")
+        case .layers: L10n.text("Layers")
+        case .play: L10n.text("Glass Play")
+        case .seal: L10n.text("Seal")
+        case .shiba: L10n.text("Shiba")
+        case .cat: L10n.text("Cat")
+        case .friends: L10n.text("Friends")
+        case .panda: L10n.text("Panda")
+        case .arc: L10n.text("Arc")
         case .classic: L10n.text("Classic")
         case .aurora: L10n.text("Aurora")
         case .porcelain: L10n.text("Porcelain")
@@ -37,12 +69,14 @@ enum AppIconChoice: String, CaseIterable, Identifiable {
         case .roseQuartz: L10n.text("Rose Quartz")
         case .citrus: L10n.text("Citrus")
         case .cosmic: L10n.text("Cosmic")
+        case .blackGold: L10n.text("Black Gold")
+        case .pink: L10n.text("Pink")
         }
     }
     /// The artwork's image set.
     var art: String { "AppIconArt-\(rawValue)" }
-    /// The alternate icon's name on iPhone and iPad; nil for the app's own.
-    var alternateName: String? { self == .standard ? nil : "AppIcon-\(rawValue)" }
+    /// The alternate icon's name on iPhone, iPad and Apple TV; nil for the app's own.
+    var alternateName: String? { self == .standard ? nil : self == .pocket ? "AppIcon" : "AppIcon-\(rawValue)" }
 }
 
 /// The icon in use and the way to change it.
@@ -65,13 +99,12 @@ enum AppIconChoice: String, CaseIterable, Identifiable {
         return Image((current ?? .standard).art)
     }
 
-    #if os(iOS)
+    #if os(iOS) || os(tvOS)
     /// False where the system offers no alternate icons, such as an iPad app running on a Mac.
     static var isAvailable: Bool { UIApplication.shared.supportsAlternateIcons }
 
     private init() {
         let name = UIApplication.shared.alternateIconName
-        // 1.8.21 had Classic as the alternate AppIcon-Classic; a phone still set to it lands on .standard, Classic.
         current = AppIconChoice.allCases.first { $0.alternateName == name } ?? .standard
     }
 
@@ -93,7 +126,7 @@ enum AppIconChoice: String, CaseIterable, Identifiable {
 
     #if os(macOS)
     static let isAvailable = true
-    /// The chosen icon's raw value, or `customValue`; missing for Classic.
+    /// The chosen icon's raw value, or `customValue`; missing for the app's own icon.
     static let key = "appIcon"
     private static let customValue = "Custom"
     /// The viewer's picture, as a 1024 px square.
@@ -122,11 +155,14 @@ enum AppIconChoice: String, CaseIterable, Identifiable {
     func apply() {
         if current == nil, let custom {
             NSApp.applicationIconImage = custom.shaped ? custom.art : Self.dockImage(custom.art)
+            applyToBundle(NSApp.applicationIconImage, id: Self.customValue + Self.customStamp)
         } else if let current, current != .standard, let art = NSImage(named: current.art) {
             NSApp.applicationIconImage = Self.dockImage(art)
+            applyToBundle(NSApp.applicationIconImage, id: current.rawValue)
         } else {
             // The app's own icon, from its bundle.
             NSApp.applicationIconImage = nil
+            applyToBundle(nil, id: nil)
         }
         #if DEBUG
         // `-qaDockIcon <path>` writes the Dock icon to a PNG, as the Dock can't be seen from a QA run.
@@ -135,6 +171,36 @@ enum AppIconChoice: String, CaseIterable, Identifiable {
             try? png.write(to: URL(fileURLWithPath: path))
         }
         #endif
+    }
+
+    /// The Dock draws `applicationIconImage` only while the app runs; once it quits, the Dock, Finder and Launchpad
+    /// show the icon of the app itself (#1135). So the chosen icon is set on the app too, as Finder's Get Info does it
+    /// (an `Icon\r` file in the bundle). An update replaces the bundle and the icon with it, so it's checked at every
+    /// launch, but written only when it's missing or another one was chosen.
+    private func applyToBundle(_ image: NSImage?, id: String?) {
+        let bundle = Bundle.main.bundleURL.path
+        let hasIcon = FileManager.default.fileExists(atPath: bundle + "/Icon\r")
+        let written = UserDefaults.standard.string(forKey: Self.bundleKey)
+        guard let id, let image else {
+            if hasIcon { NSWorkspace.shared.setIcon(nil, forFile: bundle, options: []) }
+            UserDefaults.standard.removeObject(forKey: Self.bundleKey)
+            return
+        }
+        guard !hasIcon || written != id else { return }
+        if NSWorkspace.shared.setIcon(image, forFile: bundle, options: []) {
+            UserDefaults.standard.set(id, forKey: Self.bundleKey)
+        } else {
+            // Such as an account that isn't an administrator, or an app opened from a disk image.
+            UserDefaults.standard.removeObject(forKey: Self.bundleKey)
+            failure = L10n.text("Yingxia can't change its own icon where it's installed, so the Dock shows this icon only while Yingxia is open.")
+        }
+    }
+    /// The icon last set on the app itself.
+    private static let bundleKey = "appIconOnBundle"
+    /// Tells one picture from the next, so a new one is set on the app too.
+    private static var customStamp: String {
+        let changed = (try? FileManager.default.attributesOfItem(atPath: customFile.path))?[.modificationDate] as? Date
+        return "-\(Int(changed?.timeIntervalSince1970 ?? 0))"
     }
 
     func choose(_ choice: AppIconChoice) async {
@@ -178,7 +244,7 @@ enum AppIconChoice: String, CaseIterable, Identifiable {
         chooseCustom()
     }
 
-    /// Forgets the picture, and goes back to Classic if it was in use.
+    /// Forgets the picture, and goes back to the app's own icon if it was in use.
     func removeCustom() {
         try? FileManager.default.removeItem(at: Self.customFile)
         custom = nil
@@ -252,17 +318,47 @@ enum AppIconChoice: String, CaseIterable, Identifiable {
 
 struct AppIconSettingsView: View {
     @State private var icons = AppIcons.shared
+    @State private var accounts = AccountStore.shared
     #if os(macOS)
     @State private var choosesPicture = false
     #endif
+    #if os(tvOS)
+    /// The row in focus, whose icon the left of the page shows.
+    @FocusState private var focused: AppIconChoice?
+    #endif
 
     var body: some View {
-        SettingsPage(title: L10n.text("App Icon"), symbol: "app.badge") {
+        Group {
+            #if os(tvOS)
+            TVSettingsSubpage(title: L10n.text("App Icon")) {
+                AppIconPreview(choice: focused ?? icons.current ?? .standard)
+            } content: {
+            SettingsGroup(footer: icons.failure ?? note) {
+                ForEach(choices) { choice in
+                    Button { pick(choice) } label: {
+                        TVSettingsRowLabel(title: choice.title, value: choice.proOnly ? L10n.text("Pro") : nil) {
+                            Image(choice.art).resizable().interpolation(.high).scaledToFill()
+                                .frame(width: 54, height: 54)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            Image(systemName: locked(choice) ? "lock.fill" : "checkmark").font(.system(size: 26, weight: .semibold))
+                                .opacity(icons.current == choice || locked(choice) ? 1 : 0)
+                        }
+                    }
+                    .glassRow()
+                    .focused($focused, equals: choice)
+                    .accessibilityIdentifier("appIcon.\(choice.rawValue)")
+                    .accessibilityAddTraits(icons.current == choice ? .isSelected : [])
+                }
+            }
+            }
+            #else
+            SettingsPage(title: L10n.text("App Icon"), symbol: "app.badge", glassCards: true) {
             SettingsGroup(footer: icons.failure ?? note) {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: AppIconTile.width), spacing: 12, alignment: .top)], spacing: 18) {
-                    ForEach(AppIconChoice.allCases) { choice in
-                        Button { Task { await icons.choose(choice) } } label: {
-                            AppIconTile(image: Image(choice.art), title: choice.title, selected: icons.current == choice)
+                    ForEach(choices) { choice in
+                        Button { pick(choice) } label: {
+                            AppIconTile(image: Image(choice.art), title: choice.title, selected: icons.current == choice,
+                                        badge: choice.proOnly ? (locked(choice) ? .locked : .pro) : nil)
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("appIcon.\(choice.rawValue)")
@@ -300,8 +396,10 @@ struct AppIconSettingsView: View {
                 if case .success(let url) = result { icons.importPicture(url) }
             }
             #endif
+            }
+            #endif
         }
-        #if DEBUG && os(iOS)
+        #if DEBUG && (os(iOS) || os(tvOS))
         // `-qaChooseIcon <name>` picks that icon as a tap would. Not on the Mac, where the choice is saved in the
         // viewer's own defaults; pass `-appIcon <name>` there instead.
         .task {
@@ -320,15 +418,53 @@ struct AppIconSettingsView: View {
         #endif
     }
 
+    /// Every icon, the Pro ones only where Pro is offered (not in App Store builds), or when one is in use.
+    private var choices: [AppIconChoice] {
+        AppIconChoice.ordered.filter { !$0.proOnly || accounts.proAvailable || icons.current == $0 }
+    }
+
+    private func locked(_ choice: AppIconChoice) -> Bool { choice.proOnly && !accounts.isPro && icons.current != choice }
+
+    private func pick(_ choice: AppIconChoice) {
+        if locked(choice) {
+            icons.failure = L10n.text("Black Gold and Pink are for Pro members.")
+            return
+        }
+        Task { await icons.choose(choice) }
+    }
+
     private var note: String {
         #if os(macOS)
-        L10n.text("The Dock shows the icon you pick while Yingxia is open. Elsewhere, such as in Finder, the app keeps Classic.")
+        L10n.text("The Dock and Finder show the icon you pick, also while Yingxia is closed.")
+        #elseif os(tvOS)
+        // The top shelf image belongs to the app, not the icon.
+        L10n.text("The icon on the Home Screen. When Yingxia sits in the top row, the picture above it stays Pocket.")
         #else
         L10n.text("The icon on your Home Screen. The system confirms the change with a short message.")
         #endif
     }
 }
 
+#if os(tvOS)
+/// An icon as the Apple TV Home Screen shows it: the wide image stack from Config/tvOS/Assets.xcassets, flattened.
+private struct AppIconPreview: View {
+    let choice: AppIconChoice
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 30, style: .continuous)
+        Group {
+            if let stack = UIImage(named: choice.alternateName ?? "App Icon - Small") {
+                Image(uiImage: stack).resizable()
+            } else {
+                Image(choice.art).resizable().scaledToFill()
+            }
+        }
+        .frame(width: 400, height: 240)
+        .clipShape(shape)
+        .shadow(color: .black.opacity(0.45), radius: 30, y: 16)
+        .accessibilityHidden(true)
+    }
+}
+#else
 /// One icon in the picker: the artwork as an icon, its name, and a check under the one in use.
 private struct AppIconTile: View {
     #if os(macOS)
@@ -339,6 +475,9 @@ private struct AppIconTile: View {
     let image: Image
     let title: String
     let selected: Bool
+    /// The Pro mark on a Pro member's icon: a lock until the viewer is a member.
+    enum Badge { case pro, locked }
+    var badge: Badge?
     /// False for a picture that brings its own shape.
     var masked = true
 
@@ -363,6 +502,19 @@ private struct AppIconTile: View {
             .overlay {
                 RoundedRectangle(cornerRadius: Self.size * 0.225 + 4, style: .continuous)
                     .strokeBorder(selected ? systemAccent : .clear, lineWidth: 2.5)
+            }
+            .overlay(alignment: .topTrailing) {
+                if let badge {
+                    HStack(spacing: 2) {
+                        if badge == .locked { Image(systemName: "lock.fill").font(.system(size: 7, weight: .bold)) }
+                        Text(L10n.text("Pro")).font(.system(size: 9, weight: .bold))
+                    }
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 5).frame(height: 15)
+                    .background(Capsule().fill(LinearGradient(colors: [Color(red: 1, green: 0.86, blue: 0.5), Color(red: 0.9, green: 0.66, blue: 0.24)],
+                                                              startPoint: .top, endPoint: .bottom)))
+                    .offset(x: 2, y: -2)
+                }
             }
             Text(title).font(.caption).foregroundStyle(selected ? .primary : .secondary).lineLimit(1).minimumScaleFactor(0.8)
             Image(systemName: selected ? "checkmark.circle.fill" : "circle")

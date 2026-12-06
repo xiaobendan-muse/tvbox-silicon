@@ -35,13 +35,16 @@ public final class PluginSession {
      * {@code _deadline} seconds passed once the spider started working on it.
      */
     public String request(JSONObject params) throws Exception {
+        // The app opening the source ahead of the viewer (EmbeddedJarHost.warm): by now the runtime is up and the
+        // spider exists, its init done, which is all the first real request would have waited for.
+        if (params.optBoolean("_warm")) return "{}";
         var stopAt = params.opt("_stopAt") instanceof java.util.concurrent.atomic.AtomicLong value ? value : new java.util.concurrent.atomic.AtomicLong();
         long seconds = params.optLong("_deadline", 0);
         if (seconds > 0) {
             long deadline = System.currentTimeMillis() + seconds * 1000;
             stopAt.accumulateAndGet(deadline, (current, next) -> current == 0 ? next : Math.min(current, next));
         }
-        String kind = params.has("spiderAction") ? "action " + params.optString("spiderAction")
+        String kind = params.has("proxy") ? "proxy" : params.has("spiderAction") ? "action " + params.optString("spiderAction")
             : params.has("spiderUI") ? "window"
             : params.has("play") ? "play flag=" + params.optString("flag") : params.has("ids") ? "detail"
             : params.has("wd") ? "search" : params.has("t") ? "category" : "home";
@@ -53,18 +56,19 @@ public final class PluginSession {
     }
 
     private String performRequest(JSONObject params) throws Exception {
+        if (params.has("proxy")) return proxy(params.getString("proxy"));
         if (params.has("spiderAction")) return action(params.getString("spiderAction"));
         // The app sends string parameters, so the event arrives as JSON text.
         if (params.has("spiderUI")) return window(params.get("spiderUI") instanceof JSONObject event ? event : new JSONObject(params.getString("spiderUI")));
         if (params.has("play")) {
             String required = params.optString("detailID", "");
             if (!required.isEmpty() && !required.equals(detailID) && !required.equals(detailVideoID)) {
-                String detail = content(() -> spider.detailContent(List.of(required)), false);
+                String detail = content(() -> spider.detailContent(ids(required)), false);
                 if (detail == null || detail.isBlank()) throw new IllegalStateException("The source returned no video details before playback");
                 detailID = required;
                 detailVideoID = videoID(detail);
             }
-            Operation play = () -> spider.playerContent(params.optString("flag"), params.getString("play"), List.of());
+            Operation play = () -> spider.playerContent(params.optString("flag"), params.getString("play"), new java.util.ArrayList<>());
             String result = content(play, false);
             // The plugin has no sign-in for this line's drive: it signs in itself (the app shows its code), then the line is asked again.
             String drive = bridge == null ? null : OwnDriveSignIn.missingDrive(result);
@@ -73,7 +77,7 @@ public final class PluginSession {
         }
         if (params.has("ids")) {
             String id = params.getString("ids");
-            String result = content(() -> spider.detailContent(List.of(id)), false);
+            String result = content(() -> spider.detailContent(ids(id)), false);
             detailID = id;
             detailVideoID = videoID(result);
             return result;
@@ -128,6 +132,20 @@ public final class PluginSession {
         }
         return new JSONObject().put("notices", new org.json.JSONArray(PluginNotices.take())).put("ui", PluginWindows.state()).toString();
     }
+
+    /**
+     * The plugin's answer to a query on Android TVBox's local proxy ({@code do=live&type=txt&ext=…}), which
+     * configurations' live playlists point at as {@code http://127.0.0.1:9978/proxy?…}: what FongMi's server
+     * would send back for it.
+     */
+    private String proxy(String query) throws Exception {
+        if (bridge == null) throw new IllegalStateException("This plugin has no local proxy");
+        return bridge.proxyAnswer(CloudDriveBridge.queryParameters(query)).toString();
+    }
+
+    /** A list the plugin may change, as TVBox passes it: 小雅's AListSh rewrites ids.set(0, …) in detailContent, which
+     *  failed every detail page on an immutable List.of (#1298). */
+    static List<String> ids(String id) { return new java.util.ArrayList<>(List.of(id)); }
 
     /** The category's filter choices (`filters`, JSON text) as the spider's `extend` map. */
     static java.util.HashMap<String, String> extend(JSONObject params) throws org.json.JSONException {

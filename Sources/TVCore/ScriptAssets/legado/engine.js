@@ -256,7 +256,7 @@ function makeSource(json) {
         put(k, v) { store.set('v', k, v); return v; }, get(k) { return store.get('v', k); },
         getVariable() { return store.get('sourceVariable', 'v'); }, putVariable(v) { if (v == null) store.remove('sourceVariable', 'v'); else store.set('sourceVariable', 'v', v); },
         setVariable(v) { this.putVariable(v); },
-        getLoginInfo() { return store.get('login', 'info') || null; }, getLoginInfoMap() { return lenientJSON(store.get('login', 'info')) ?? {}; },
+        getLoginInfo() { return store.get('login', 'info') || null; }, getLoginInfoMap() { return mapView(lenientJSON(store.get('login', 'info'))); },
         putLoginInfo(info) { store.set('login', 'info', info); return true; }, removeLoginInfo() { store.remove('login', 'info'); },
         getLoginHeader() { return store.get('login', 'header') || null; }, getLoginHeaderMap() { return lenientJSON(store.get('login', 'header')) ?? null; },
         putLoginHeader(header) { store.set('login', 'header', header); }, removeLoginHeader() { store.remove('login', 'header'); },
@@ -265,6 +265,35 @@ function makeSource(json) {
         refreshExplore() { exploreKindsKept = null; }, refreshJSLib() { }, getConcurrentRate() { return json.concurrentRate ?? null; },
         getDisplayNameGroup() { return json.bookSourceName ?? ''; },
     }), json);
+}
+/// A plain object that also answers Java's Map calls (Legado hands scripts a HashMap: `getLoginInfoMap().get('账号')`).
+function mapView(value) {
+    const map = value && typeof value === 'object' && !Array.isArray(value) ? { ...value } : {};
+    const methods = {
+        get(k) { return map[String(k)] ?? null; }, put(k, v) { const old = map[String(k)] ?? null; map[String(k)] = v; return old; },
+        getOrDefault(k, d) { return String(k) in map ? map[String(k)] : d; }, containsKey(k) { return String(k) in map; },
+        remove(k) { const old = map[String(k)] ?? null; delete map[String(k)]; return old; }, keySet() { return Object.keys(map); },
+        values() { return Object.values(map); }, size() { return Object.keys(map).length; }, isEmpty() { return !Object.keys(map).length; },
+    };
+    for (const [k, fn] of Object.entries(methods)) Object.defineProperty(map, k, { value: fn, enumerable: false, configurable: true, writable: true });
+    return map;
+}
+/// Java's text for a JSON value, as Rhino shows the maps and lists Legado's JsonPath gives scripts: `{id=1, name=x}`.
+function javaText(value) {
+    if (value == null) return 'null';
+    if (Array.isArray(value)) return '[' + value.map(javaText).join(', ') + ']';
+    if (typeof value === 'object') return '{' + Object.entries(value).map(([k, v]) => k + '=' + javaText(v)).join(', ') + '}';
+    return String(value);
+}
+/// A JSON object handed to a script as `result` (a list item, say) is a Java map there: `String(result)` reads
+/// `{id=123, ...}`, which sources match against (`String(result).match(/id=(\d+)/)`).
+function javaShaped(value) {
+    if (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype && Object.isExtensible(value)
+        && !Object.prototype.hasOwnProperty.call(value, 'toString')) {
+        // In place and not enumerable: keys, JSON and a map view's own methods (`mapView`) stay as they were.
+        Object.defineProperty(value, 'toString', { value() { return javaText(this); }, enumerable: false, configurable: true, writable: true });
+    }
+    return value;
 }
 function headerMap(hasLoginHeader = true) {
     const map = {};
@@ -308,7 +337,7 @@ class Book extends RuleData {
     toNovel() {
         return { sourceKey: S.bookSourceUrl, url: String(this.bookUrl ?? ''), name: String(this.name ?? ''), author: String(this.author ?? ''), kind: String(this.kind ?? ''),
             intro: String(this.intro ?? ''), cover: String(this.coverUrl ?? ''), lastChapter: String(this.latestChapterTitle ?? ''), wordCount: String(this.wordCount ?? ''),
-            tocURL: String(this.tocUrl ?? ''), variables: stringMap(this.variableMap) };
+            tocURL: String(this.tocUrl ?? ''), variables: stringMap(this.variableMap), isAudio: Number(S.bookSourceType) === 1 };
     }
 }
 class Chapter extends RuleData {
@@ -441,13 +470,14 @@ function webView({ url = null, html = null, js = null, headers = {}, challenge =
     if (tracing) log(`webview ${url ?? '(html)'}${js ? ' js' : ''}${challenge ? ' (check)' : ''}`);
     const answer = JSON.parse(host('novel.webview', JSON.stringify({ url, html, js, ua: agent, headers, jar: String(S?.bookSourceUrl ?? ''), timeout: Math.min(25, left / 1000 - 2), challenge })));
     if (answer.failed) fail(answer.failed);
-    return { content: String(answer.content ?? ''), url: String(answer.url || url || '') };
+    return { content: String(answer.content ?? ''), url: String(answer.url || url || ''), code: Number(answer.code) || 0 };
 }
 function perform(request) {
     if (request.webView && !isDataUrl(request.url)) {
         const url = request.encodedQuery != null ? request.urlNoQuery + '?' + request.encodedQuery : request.url;
         const page = webView({ url, js: request.webJs, headers: request.headers });
-        return new StrResponse(page.url || url, page.content, 200, {});
+        // The page's own status, so that an error page (a 502 from Cloudflare) reads as no books, not as one (#2126).
+        return new StrResponse(page.url || url, page.content, page.code || 200, {});
     }
     let lastError;
     const tries = Math.min(Math.max(request.retry || 0, 0), 3) + 1;
@@ -1238,6 +1268,7 @@ class Analyzer {
     }
 
     evalJS(code, result) {
+        result = javaShaped(result);
         const scope = {
             java: this, cookie, cache, source, book: this.book, result, baseUrl: this.baseUrl, chapter: this.chapter, title: this.chapter?.title ?? null,
             src: this.content, nextChapterUrl: this.nextChapterUrl, rssArticle: null, fromBookInfo: false,
@@ -1300,7 +1331,9 @@ Object.assign(Analyzer.prototype, {
     s2t(text) { try { return host('novel.convert', JSON.stringify({ text: String(text ?? ''), to: 'hant' })) ?? String(text); } catch { return String(text ?? ''); } },
     log(message) { log(isNode(message) ? outerHTML(message) : jsString(message)); return message; },
     logType(value) { log(value == null ? 'null' : Array.isArray(value) ? 'Array' : typeof value); },
-    toast(message) { log('toast', jsString(message)); }, longToast(message) { log('toast', jsString(message)); },
+    toast(message) { log('toast', jsString(message)); signInSaid?.push(jsString(message)); }, longToast(message) { this.toast(message); },
+    // The sign-in form's script calls (Legado's SourceLoginJsExtensions).
+    upLoginData(data) { if (signInValues) Object.assign(signInValues, stringMap(data instanceof JavaMap ? data.toJSON() : data)); }, reLoginView() { }, copyText(text) { log('copyText', jsString(text)); },
     randomUUID() { const h = Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join(''); return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20)}`; },
     androidId() { let id = store.get('device', 'androidId'); if (!id) { id = Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join(''); store.set('device', 'androidId', id); } return id; },
     getCookie(tag, key) { return key ? cookie.getKey(tag, key) : cookie.getCookie(tag); },
@@ -1708,6 +1741,29 @@ function chapterContent(book, chapter, nextChapterUrl) {
     return text;
 }
 
+/// An audio source's chapter (`bookSourceType` 1): its content rule gives the sound's address, as Legado's
+/// AudioPlay reads it: unformatted, and with the `url,{options}` of any rule URL (headers, a JS step).
+function chapterAudio(book, chapter) {
+    const rule = ruleOf('ruleContent');
+    const page = chapter.getAbsoluteURL();
+    let address = chapter.url;
+    if (rule.content && String(rule.content).trim()) {
+        const response = performChecked(buildRequest(page, { baseUrl: book.tocUrl, ruleData: book, chapter }), { book, chapter });
+        const an = new Analyzer({ ruleData: book, chapter });
+        an.setContent(response.body(), page);
+        an.setRedirectUrl(response.url());
+        address = an.getString(rule.content, undefined, false, false);
+    }
+    address = String(address ?? '').trim();
+    if (address.includes('&amp;')) address = unescapeHtml(address);
+    if (!address) fail('The chapter has no audio.');
+    const request = buildRequest(address, { baseUrl: page, ruleData: book, chapter });
+    if (request.method !== 'GET' || request.webView) fail('This audio needs a request the player cannot make.');
+    const url = request.encodedQuery != null ? request.urlNoQuery + '?' + request.encodedQuery : request.url;
+    if (!/^https?:/i.test(url)) fail('The chapter has no audio.');
+    return { url, headers: stringMap(request.headers) };
+}
+
 let exploreKindsKept = null;
 function exploreKinds() {
     if (exploreKindsKept) return exploreKindsKept;
@@ -1938,6 +1994,81 @@ for (const [name, fn] of Object.entries({
     if (!('attr' in Array.prototype)) Object.defineProperty(Array.prototype, 'attr', { value(name) { for (const n of this) { const v = attrOf(n, String(name), ''); if (v) return v; } return ''; }, writable: true, configurable: true });
 }
 
+// --- Signing in (Legado's SourceLoginDialog) ----------------------------------------------------
+// A source signs in with a form (`loginUi`: text, password, select and toggle fields, labels and buttons). What the
+// form holds is the source's login info, which the `loginUrl` script's login() reads (source.getLoginInfoMap()) to
+// sign in, usually keeping a token with source.putLoginHeader(). A source with no form signs in on its website.
+let signInSaid = null, signInValues = null;
+const inlineJS = rule => { const t = String(rule ?? '').trim(); const m = /^<js>([\s\S]*?)<\/js>$/i.exec(t) ?? /^@js:([\s\S]*)$/i.exec(t); return m ? m[1].trim() : null; };
+const isWebAddress = text => /^https?:\/\/\S+$/i.test(String(text ?? '').trim());
+/// The `loginUrl` script, or '' when there is none or it is a web page.
+const loginScript = () => { const t = String(S.loginUrl ?? '').trim(); const code = inlineJS(t) ?? t; return isWebAddress(code) ? '' : code; };
+/// Runs `code` after the login script, with the form's values as `result`; answers what it said and the values it set.
+function signInRun(code, values) {
+    signInSaid = []; signInValues = { ...values };
+    try {
+        const an = new Analyzer({}); an.baseUrl = S.bookSourceUrl;
+        const value = an.evalJS((loginScript() ? loginScript() + '\n' : '') + code, mapView(values));
+        return { value, said: signInSaid, values: signInValues };
+    } catch (error) {
+        // A script's own message (`throw '密码错误'`) as it wrote it.
+        if (error instanceof LegadoError) throw error;
+        fail(String(error?.message ?? error));
+    } finally { signInSaid = null; signInValues = null; }
+}
+function signInRows(stored) {
+    const rule = String(S.loginUi ?? '').trim();
+    if (!rule || rule.replace(/\s/g, '') === '[]') return [];
+    if (rule.startsWith('{') && Number(lenientJSON(rule)?.version) === 2) fail("This source's sign-in form isn't supported yet.");
+    const js = inlineJS(rule);
+    let rows = js != null ? signInRun(js, stored).value : rule;
+    if (typeof rows === 'string' || rows instanceof String) rows = lenientJSON(String(rows));
+    if (!Array.isArray(rows)) fail("This source's sign-in form couldn't be read.");
+    return Array.from(rows).filter(r => r && typeof r === 'object').map(r => ({
+        name: String(r.name ?? ''), type: String(r.type ?? 'text'), action: r.action == null || r.action === '' ? null : String(r.action),
+        chars: Array.isArray(r.chars) ? r.chars.filter(c => c != null).map(String) : [], default: r.default == null ? null : String(r.default),
+    })).filter(r => ['text', 'password', 'select', 'toggle', 'button', 'label'].includes(r.type) && r.name.trim());
+}
+/// The web page a source with no form signs in on: its `loginUrl` when that is an address.
+function signInPage() {
+    if (String(S.loginUi ?? '').replace(/\s/g, '').replace(/^\[\]$/, '')) return null;
+    const page = inlineJS(S.loginUrl) ?? String(S.loginUrl ?? '').trim();
+    return isWebAddress(page) ? absoluteURL(S.bookSourceUrl, page.trim()) : null;
+}
+/// Signing out: the login info, the login header, and what signing in on the website kept.
+function signOut() {
+    store.remove('login', 'info'); store.remove('login', 'header');
+    const page = signInPage();
+    if (page && store.get('login', 'web')) cookie.removeCookie(page);
+    store.remove('login', 'web');
+    return true;
+}
+function signInForm() {
+    const kept = lenientJSON(store.get('login', 'info'));
+    const stored = kept && typeof kept === 'object' && !Array.isArray(kept) ? stringMap(kept) : {};
+    const rows = signInRows(stored);
+    const values = {};
+    for (const r of rows) if (r.type !== 'button' && r.type !== 'label') values[r.name] = stored[r.name] ?? r.default ?? (r.chars[0] ?? '');
+    return { rows, values, web: signInPage(), signedIn: !!(store.get('login', 'info') || store.get('login', 'header') || store.get('login', 'web')) };
+}
+/// The form's Sign In: keeps the values as the source's login info, then runs its login().
+function signIn(values) {
+    const map = stringMap(values);
+    if (!Object.keys(map).length) { store.remove('login', 'info'); return { said: [], values: null }; }
+    store.set('login', 'info', JSON.stringify(map));
+    if (!loginScript()) return { said: [], values: null };
+    const { value, said, values: changed } = signInRun("typeof login == 'function' ? (login.apply(this), true) : false", map);
+    if (value === false) fail('This source has no login function.');
+    return { said, values: changed };
+}
+/// A form button: a web page to open, or a script run with the form's values.
+function signInAction(values, action) {
+    const text = String(action ?? '').trim();
+    if (isWebAddress(text)) return { said: [], values: null, open: text };
+    const { said, values: changed } = signInRun(text, stringMap(values));
+    return { said, values: changed };
+}
+
 // --- Entry points (NovelRuntime.swift) --------------------------------------------------------
 const baselineGlobals = new Set([...Object.getOwnPropertyNames(globalThis), '__legado', '__cryptoJS', 'CryptoJS']);
 function resetSourceState() {
@@ -1952,7 +2083,7 @@ const globalScript = code => rhinoSyntax(String(code)).replace(/^(let|const)(\s+
 function load(text) {
     const json = typeof text === 'string' ? JSON.parse(text) : text;
     if (!json || typeof json !== 'object' || !json.bookSourceUrl) fail('This is not a Legado book source.');
-    if (json.bookSourceType != null && Number(json.bookSourceType) !== 0) fail('This is not a text book source.');
+    if (json.bookSourceType != null && ![0, 1].includes(Number(json.bookSourceType))) fail('This is not a text book source.');
     resetSourceState();
     S = json; source = makeSource(json);
     globalThis.source = source;
@@ -2024,6 +2155,20 @@ globalThis.__legado = {
         const paragraphs = String(text).split(/\r?\n/).map(line => line.replace(/<img[^>]*>/gi, '').replace(/^[\s　 ]+|[\s　 ]+$/g, '')).filter(Boolean);
         return { title: String(chapter.title ?? ''), paragraphs, variables: stringMap(chapter.variableMap) };
     }, budget),
+    audio: (value, chapterValue, budget) => run(() => {
+        const book = bookFrom(value);
+        if (!book.tocUrl) book.tocUrl = book.bookUrl;
+        const chapter = chapterFrom(chapterValue, book);
+        const sound = chapterAudio(book, chapter);
+        keepBook(book);
+        return { url: sound.url, headers: sound.headers, title: String(chapter.title ?? '') };
+    }, budget),
+    loginForm: budget => run(() => signInForm(), budget),
+    login: (values, budget) => run(() => signIn(values), budget),
+    loginAction: (values, action, budget) => run(() => signInAction(values, action), budget),
+    logout: budget => run(() => signOut(), budget),
+    // The cookies of a sign-in on the website, for the source's requests (Legado's WebViewLoginFragment).
+    keepCookies: (url, text, budget) => run(() => { cookie.replaceCookie(String(url), String(text)); store.set('login', 'web', '1'); return true; }, budget),
     // Debugging: a rule run on a text.
     rule: (rule, content, base) => run(() => new Analyzer({}).setContent(String(content), base).getStringList(String(rule))),
 };

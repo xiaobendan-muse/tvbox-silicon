@@ -18,7 +18,6 @@ struct DanmakuSettingsView: View {
 
 /// The look and filters as stored, under the keys `DanmakuCanvas` and the player's menus read.
 struct DanmakuSettings: DynamicProperty {
-    @AppStorage(DanmakuPreference.key) var shows = true
     @AppStorage(DanmakuArea.key) var area = DanmakuArea.standard
     @AppStorage(DanmakuStyle.fontSizeKey) var fontSize = DanmakuStyle.standardFontSize
     @AppStorage(DanmakuStyle.opacityKey) var opacity = DanmakuStyle.standardOpacity
@@ -28,6 +27,8 @@ struct DanmakuSettings: DynamicProperty {
     @AppStorage(DanmakuStyle.bottomKey) var bottom = true
     @AppStorage(DanmakuFilter.colorsKey) var colors = true
     @AppStorage(DanmakuFilter.wordsKey) var storedWords = ""
+    @AppStorage(DanmakuStyle.spacingKey) var spacing = DanmakuStyle.standardSpacing
+    @AppStorage(DanmakuDensity.key) var density = DanmakuDensity.standard
 
     var words: [String] { DanmakuFilter.words(storedWords) }
 
@@ -47,16 +48,21 @@ struct DanmakuSettings: DynamicProperty {
     var isStandard: Bool {
         area == .standard && fontSize == DanmakuStyle.standardFontSize && opacity == DanmakuStyle.standardOpacity
             && speed == DanmakuStyle.standardSpeed && scrolling && top && bottom && colors
+            && DanmakuStyle.lineSpacing(spacing) == DanmakuStyle.standardSpacing && density == .standard
     }
 
     func reset() {
         area = .standard; fontSize = DanmakuStyle.standardFontSize; opacity = DanmakuStyle.standardOpacity
         speed = DanmakuStyle.standardSpeed; scrolling = true; top = true; bottom = true; colors = true
+        spacing = DanmakuStyle.standardSpacing; density = .standard
     }
 
     static var colorsNote: String { L10n.text("Turn off Colored Comments to draw every comment in white, which stays readable over bright pictures.") }
     static var wordsNote: String {
         L10n.text("Comments containing any of these words are hidden in every video. Put a pattern between slashes, like /^哈+$/, to match it as a regular expression.")
+    }
+    static var densityNote: String {
+        L10n.text("Fewer and Fewest hide a comment repeated within a few seconds and let fewer comments start scrolling each second.")
     }
     static var appliesNote: String { L10n.text("Applies to comments in every video, including one that is playing.") }
 }
@@ -68,6 +74,7 @@ struct DanmakuPreview: View {
     @AppStorage(DanmakuArea.key) private var area = DanmakuArea.standard
     @AppStorage(DanmakuStyle.fontSizeKey) private var fontSize = DanmakuStyle.standardFontSize
     @AppStorage(DanmakuStyle.opacityKey) private var opacity = DanmakuStyle.standardOpacity
+    @AppStorage(DanmakuStyle.spacingKey) private var spacing = DanmakuStyle.standardSpacing
     @State private var start = Date()
     @State private var showsArea = false
     @State private var appeared = false
@@ -80,7 +87,7 @@ struct DanmakuPreview: View {
             ZStack(alignment: .topLeading) {
                 SubtitleScene()
                 if showsArea {
-                    let frame = DanmakuEngine.areaFrame(in: Self.screen, area: area, textScale: DanmakuStyle.textScale(fontSize))
+                    let frame = DanmakuEngine.areaFrame(in: Self.screen, area: area, textScale: DanmakuStyle.textScale(fontSize), spacing: spacing)
                     let shrink = size.width / Self.screen.width
                     RoundedRectangle(cornerRadius: 4)
                         .fill(Brand.amber.opacity(0.12))
@@ -146,13 +153,7 @@ private struct FormDanmakuSettingsPage: View {
     var body: some View {
         Form {
             Group {
-                Section {
-                    Toggle(isOn: settings.$shows) {
-                        FormLabel(symbol: "text.bubble.fill", tint: .teal, title: L10n.text("Show Danmaku"))
-                    }
-                    .settingsSwitch()
-                }
-                Section {
+                SettingsCardSection {
                     Picker(selection: settings.$area) {
                         ForEach(DanmakuArea.allCases, id: \.self) { Text($0.title).tag($0) }
                     } label: {
@@ -186,10 +187,22 @@ private struct FormDanmakuSettingsPage: View {
                             Image(systemName: "hare.fill")
                         }
                     }
+                    Picker(selection: Binding(get: { DanmakuStyle.lineSpacing(settings.spacing) }, set: { settings.spacing = $0 })) {
+                        ForEach(DanmakuStyle.spacings, id: \.self) { Text(DanmakuStyle.spacingTitle($0)).tag($0) }
+                    } label: {
+                        FormLabel(symbol: "arrow.up.and.down", tint: .orange, title: L10n.text("Line Spacing"))
+                    }
+                    Picker(selection: settings.$density) {
+                        ForEach(DanmakuDensity.allCases, id: \.self) { Text($0.title).tag($0) }
+                    } label: {
+                        FormLabel(symbol: "line.3.horizontal.decrease", tint: .teal, title: L10n.text("Density"))
+                    }
                 } header: {
                     Text(L10n.text("Display"))
+                } footer: {
+                    Text(DanmakuSettings.densityNote)
                 }
-                Section {
+                SettingsCardSection {
                     Toggle(isOn: settings.$scrolling) {
                         FormLabel(symbol: "arrow.left", tint: .blue, title: L10n.text("Scrolling Comments"))
                     }
@@ -211,7 +224,7 @@ private struct FormDanmakuSettingsPage: View {
                 } footer: {
                     Text(DanmakuSettings.colorsNote)
                 }
-                Section {
+                SettingsCardSection {
                     HStack {
                         TextField(L10n.text("Add a word or /pattern/"), text: $newWord)
                             .onSubmit(addWord)
@@ -224,7 +237,7 @@ private struct FormDanmakuSettingsPage: View {
                     }
                     ForEach(settings.words, id: \.self) { word in
                         HStack(spacing: 10) {
-                            Text(word).lineLimit(1).truncationMode(.middle)
+                            Label { Text(word).lineLimit(1).truncationMode(.middle) } icon: { SettingsIcon(symbol: "nosign", tint: .red) }
                             if DanmakuFilter.isPattern(word) {
                                 Image(systemName: "chevron.left.forwardslash.chevron.right").font(.caption).foregroundStyle(.secondary)
                             }
@@ -243,14 +256,16 @@ private struct FormDanmakuSettingsPage: View {
                 }
                 // Matching, the preferred platform and the server, as in the player's Danmaku Settings sheet.
                 DanmakuServiceSettings(showsSwitch: false, showsDisplay: false)
-                Section {
-                    Button(L10n.text("Reset to Standard")) { settings.reset() }
-                        .formRowButton()
+                SettingsCardSection {
+                    SettingsActionRow(symbol: "arrow.counterclockwise", title: L10n.text("Reset to Standard")) { settings.reset() }
                         .disabled(settings.isStandard)
+                } header: {
+                    EmptyView()
                 } footer: {
                     Text(DanmakuSettings.appliesNote)
                 }
             }
+            .environment(\.settingsGlassCards, true)
             .settingsRows()
         }
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -303,6 +318,7 @@ private struct TVDanmakuSettingsPage: View {
     @AppStorage(DanmakuService.serverKey) private var server = CatalogDanmakuClient.defaultServer
     @AppStorage(DanmakuService.officialLookupKey) private var officialLookup = true
     @State private var failure: String?
+    @State private var servers = DanmakuService.servers()
     private static let sizes: [Double] = [16, 18, 20, 22, 26, 30, 36]
     private static let opacities: [Double] = [0.3, 0.5, 0.7, 0.85, 1]
 
@@ -317,10 +333,7 @@ private struct TVDanmakuSettingsPage: View {
             .frame(maxHeight: .infinity)
             ScrollView {
                 VStack(alignment: .leading, spacing: 48) {
-                    TVSettingsSection {
-                        TVSettingsToggle(title: L10n.text("Show Danmaku"), isOn: settings.$shows)
-                    }
-                    TVSettingsSection(title: L10n.text("Display")) {
+                    TVSettingsSection(title: L10n.text("Display"), footer: DanmakuSettings.densityNote) {
                         TVSettingsAction(title: L10n.text("Danmaku Area"), value: settings.area.title) { settings.area = settings.area.next }
                         TVSettingsAction(title: L10n.text("Text Size"), value: DanmakuStyle.sizeTitle(settings.fontSize)) {
                             settings.fontSize = Self.sizes.first { $0 > settings.fontSize + 0.01 } ?? Self.sizes[0]
@@ -332,6 +345,10 @@ private struct TVDanmakuSettingsPage: View {
                             let speeds = settings.speeds
                             settings.speed = speeds[(settings.speedIndex + 1) % speeds.count]
                         }
+                        TVSettingsAction(title: L10n.text("Line Spacing"), value: DanmakuStyle.spacingTitle(settings.spacing)) {
+                            settings.spacing = DanmakuStyle.nextSpacing(after: settings.spacing)
+                        }
+                        TVSettingsAction(title: L10n.text("Density"), value: settings.density.title) { settings.density = settings.density.next }
                     }
                     TVSettingsSection(title: L10n.text("Comment Types"), footer: DanmakuSettings.colorsNote) {
                         TVSettingsToggle(title: L10n.text("Scrolling Comments"), isOn: settings.$scrolling)
@@ -351,9 +368,11 @@ private struct TVDanmakuSettingsPage: View {
                             let all = DanmakuProvider.allCases
                             save(source: all[((all.firstIndex(of: source) ?? 0) + 1) % all.count])
                         }
-                        TVSettingsField(title: L10n.text("Danmaku server URL"), text: Binding(get: { server }, set: { save(server: $0) }))
+                        TVSettingsLink(title: L10n.text("Danmaku Servers"), value: servers.count == 1 ? DanmakuService.title(for: servers[0]) : servers.count.formatted()) {
+                            TVDanmakuServersPage()
+                        }
                     }
-                    if !DanmakuService.isCustomServer(server) {
+                    if servers.contains(CatalogDanmakuClient.defaultServer) {
                         TVSettingsSection(footer: DanmakuService.officialLookupNote) {
                             TVSettingsToggle(title: L10n.text("Find official episodes for dmku"), isOn: $officialLookup)
                         }
@@ -373,6 +392,7 @@ private struct TVDanmakuSettingsPage: View {
         .padding(.horizontal, Layout.gutter)
         .screenBackdrop()
         .screenTitle("")
+        .onReceive(NotificationCenter.default.publisher(for: DanmakuService.changed)) { _ in servers = DanmakuService.servers() }
     }
 
     private var source: DanmakuProvider { DanmakuProvider(rawValue: preferredSource) ?? .automatic }
@@ -384,6 +404,109 @@ private struct TVDanmakuSettingsPage: View {
         } catch {
             failure = error.localizedDescription
         }
+    }
+}
+
+/// The danmaku servers on the TV (#1408): one row types a new address, saved after a local format check; each server
+/// opens its own page to test, move or remove it (#4492).
+private struct TVDanmakuServersPage: View {
+    @State private var servers = DanmakuService.servers()
+    @State private var draft = ""
+    @State private var failure: String?
+
+    var body: some View {
+        TVSettingsSubpage(symbol: "server.rack", title: L10n.text("Danmaku Servers")) {
+            TVSettingsSection(footer: failure ?? DanmakuService.serversNote) {
+                TVSettingsField(title: L10n.text("Add Server"), text: $draft, emptyValue: "")
+                    .onChange(of: draft) { _, typed in add(typed) }
+                if !servers.contains(CatalogDanmakuClient.defaultServer) {
+                    TVSettingsAction(title: L10n.text("Add Built-in Services")) {
+                        change { try DanmakuService.save(servers: servers + [CatalogDanmakuClient.defaultServer]) }
+                    }
+                }
+            }
+            TVSettingsSection(title: L10n.text("Order")) {
+                ForEach(Array(servers.enumerated()), id: \.element) { index, server in
+                    TVSettingsLink(title: DanmakuService.title(for: server), value: (index + 1).formatted()) { TVDanmakuServerPage(address: server) }
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: DanmakuService.changed)) { _ in servers = DanmakuService.servers() }
+    }
+
+    private func add(_ typed: String) {
+        guard !typed.isEmpty else { return }
+        draft = ""
+        // #4492: save on a local format check; testing is now a manual action on the server's own page.
+        do {
+            let added = try DanmakuService.normalized(typed)
+            try DanmakuService.save(servers: DanmakuService.servers() + [added])
+            failure = nil
+        } catch {
+            failure = error.localizedDescription
+        }
+    }
+    private func change(_ edit: () throws -> Void) {
+        do { try edit(); failure = nil } catch { failure = error.localizedDescription }
+    }
+}
+
+/// One danmaku server: move it in the order, or remove it.
+private struct TVDanmakuServerPage: View {
+    let address: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var servers = DanmakuService.servers()
+    @State private var checking = false
+    @State private var result: String?
+
+    var body: some View {
+        // With a single server the page has no focusable row at all, so on tvOS a Menu/Back press went to the system and
+        // left the app instead of going back (#3341): claim focus and route the exit to dismiss, as the account pages do.
+        // Only then: `loadingFocus` makes the whole page one focusable view, and with two or more servers that view took
+        // the focus the Move and Remove rows inside it needed, so none of them could be selected (#3644, #3973).
+        // A custom server now has a Test row (#4492), so it keeps the normal page and its own focus.
+        if servers.count > 1 || address != CatalogDanmakuClient.defaultServer {
+            page
+        } else {
+            page.loadingFocus(takeFocus: true) { dismiss() }
+        }
+    }
+
+    private var page: some View {
+        let index = servers.firstIndex(of: address) ?? 0
+        return TVSettingsSubpage(symbol: "server.rack", title: DanmakuService.title(for: address)) {
+            // #4492: a slow server can be saved and tested later, by hand, from here.
+            if address != CatalogDanmakuClient.defaultServer {
+                TVSettingsSection(footer: result ?? L10n.text("Test when the server is ready; a slow first reply won't stop it being saved.")) {
+                    TVSettingsAction(title: L10n.text("Test Server"), busy: checking) { Task { await test() } }
+                }
+            }
+            if servers.count > 1 {
+                TVSettingsSection(title: L10n.text("Order")) {
+                    if index > 1 { TVSettingsAction(title: L10n.text("Move to Top")) { try? DanmakuService.move(address, to: 0) } }
+                    if index > 0 { TVSettingsAction(title: L10n.text("Move Up")) { try? DanmakuService.move(address, to: index - 1) } }
+                    if index < servers.count - 1 { TVSettingsAction(title: L10n.text("Move Down")) { try? DanmakuService.move(address, to: index + 1) } }
+                }
+                TVSettingsSection(title: L10n.text("Remove")) {
+                    TVSettingsAction(title: L10n.text("Remove"), destructive: true) { try? DanmakuService.remove(address); dismiss() }
+                }
+            } else {
+                TVSettingsSection(footer: L10n.text("Add another server to move or remove this one.")) { EmptyView() }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: DanmakuService.changed)) { _ in servers = DanmakuService.servers() }
+    }
+
+    private func test() async {
+        guard !checking else { return }
+        checking = true; result = nil
+        do {
+            _ = try await DanmakuService.check(address)
+            result = L10n.text("Server responded to the test.")
+        } catch {
+            result = error.localizedDescription
+        }
+        checking = false
     }
 }
 
@@ -411,6 +534,18 @@ private struct TVDanmakuWordsPage: View {
                 }
             }
         }
+    }
+}
+#endif
+
+#if DEBUG
+/// `-qaPage danmaku-server:<address>` (Apple TV): one danmaku server's own page, to check where focus lands (#4492).
+struct QADanmakuServerPage: View {
+    let address: String
+    var body: some View {
+        #if os(tvOS)
+        NavigationStack { TVDanmakuServerPage(address: address) }
+        #endif
     }
 }
 #endif

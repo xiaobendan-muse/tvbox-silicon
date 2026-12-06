@@ -23,17 +23,31 @@ struct DiscoverCalendarView: View {
     private static func key(_ kind: TMDBCalendar.Kind, _ region: TMDBCalendar.Region) -> String { kind == .anime ? "anime" : "tv|\(region.rawValue)" }
     private var key: String { Self.key(kind, region) }
     private var week: TMDBCalendar.Week? { weeks[key] }
-    private var date: String? { picked[key] ?? week?.today()?.date ?? week?.days.first?.date }
+    private var date: String? {
+        // A pick from last week is not in the fresh week's days; fall back to today rather than show nothing.
+        let chosen = picked[key]
+        if let chosen, week?.days.contains(where: { $0.date == chosen }) ?? false { return chosen }
+        return week?.today()?.date ?? week?.days.first?.date
+    }
     private var day: TMDBCalendar.Day? { week?.days.first { $0.date == date } }
     private var isToday: Bool { day != nil && day?.date == week?.today()?.date }
     private var next: String? { isToday ? day.flatMap { DiscoverAiring.next($0.items) } : nil }
     private var dateBinding: Binding<String> { Binding(get: { date ?? "" }, set: { picked[key] = $0 }) }
 
+    /// Part of the load task's id: on the TV the view outlives the week rollover, so a week it kept is fetched again
+    /// once it no longer covers today. The week itself says so, in the calendar's own time zone (not the device's
+    /// week, which rolls over hours apart from it). A fresh week clears the mark; an answer that is still the old
+    /// week leaves it, so nothing is asked twice.
+    private var staleMark: String { week.map { $0.current() ? "" : "|stale" } ?? "" }
+
     var body: some View {
         content
             .background { DiscoverCanvas(poster: day?.items.first?.cover) }
             .foregroundStyle(.white).preferredColorScheme(.dark)
-            .task(id: key) { if weeks[key] == nil { await load() } }
+            .task(id: key + staleMark) {
+                if let week = weeks[key], week.current() { return }
+                await load()
+            }
     }
 
     #if os(tvOS)
@@ -57,7 +71,9 @@ struct DiscoverCalendarView: View {
                 if let day, !day.items.isEmpty {
                     LazyVGrid(columns: Array(repeating: GridItem(.fixed(224), spacing: 51, alignment: .top), count: 6), spacing: 66) {
                         ForEach(day.items) { item in
-                            DiscoverAiringLink(item: item) { DiscoverAiringTile(item: item, next: item.id == next, width: 224) }
+                            DiscoverAiringLink(item: item) {
+                                DiscoverAiringTile(item: item, next: item.id == next, width: 224, source: week?.source)
+                            }
                                 .accessibilityIdentifier("calendar.item.\(item.id)")
                         }
                     }.padding(.top, 54)
@@ -124,7 +140,9 @@ struct DiscoverCalendarView: View {
                 if let day, !day.items.isEmpty {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: DiscoverLayout.posterWidth), spacing: DiscoverLayout.spacing)], alignment: .leading, spacing: 22) {
                         ForEach(day.items) { item in
-                            DiscoverAiringLink(item: item) { DiscoverAiringTile(item: item, next: item.id == next) }
+                            DiscoverAiringLink(item: item) {
+                                DiscoverAiringTile(item: item, next: item.id == next, source: week?.source)
+                            }
                                 .accessibilityIdentifier("calendar.item.\(item.id)")
                         }
                     }
@@ -142,7 +160,10 @@ struct DiscoverCalendarView: View {
         .navigationTitle(L10n.text("Airing Schedule"))
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(.hidden, for: .navigationBar)
+        // The page paints itself dark whatever the system setting: the bar takes the dark scheme's ink in both modes,
+        // and keeps its background, so the grid doesn't run under the clock once scrolled (as DiscoverListView, #3972).
+        .toolbarColorScheme(.dark, for: .navigationBar)
+        .toolbarBackground(navigationBarBackground, for: .navigationBar)
         #endif
     }
     #endif
@@ -161,6 +182,15 @@ struct DiscoverCalendarView: View {
             ProgressView().frame(maxWidth: .infinity).padding(.vertical, 80)
         }
     }
+
+    #if os(iOS)
+    /// Before iOS 26 a bar applies its color scheme only while its background shows: at the top of the page the
+    /// transparent bar kept light mode's dark title and Back on this dark canvas (#4899). Its background is the one it
+    /// takes once scrolled anyway. iOS 26's bar takes the scheme without one.
+    private var navigationBarBackground: Visibility {
+        if #available(iOS 26, *) { .automatic } else { .visible }
+    }
+    #endif
 
     private func load() async {
         let (key, kind, region) = (key, kind, region)
@@ -196,10 +226,17 @@ enum DiscoverAiring {
 
     /// The line under a cover: the time and episode, else the network, else the rating.
     static func caption(_ item: TMDBCalendar.Item) -> String {
-        let parts = [time(item), item.episode.map { L10n.text("Episode %@", String($0)) }].compactMap { $0 }
-        if !parts.isEmpty { return parts.joined(separator: " · ") }
-        if let network = item.network ?? item.links.first?.name { return network }
+        let facts = facts(item)
+        if !facts.isEmpty { return facts.joined(separator: " · ") }
         return item.rating.map { "★ " + $0.formatted(.number.precision(.fractionLength(1))) } ?? " "
+    }
+
+    /// When and which episode, else the network: the caption before a TMDB title's score badges, which stand in for
+    /// the caption's own ★ score.
+    static func facts(_ item: TMDBCalendar.Item) -> [String] {
+        let parts = [time(item), item.episode.map { L10n.text("Episode %@", String($0)) }].compactMap { $0 }
+        if !parts.isEmpty { return parts }
+        return (item.network ?? item.links.first?.name).map { [$0] } ?? []
     }
 
     /// The page an airing title opens: its TMDB detail page, or for an anime TMDB's list doesn't name, the TMDB title
@@ -208,10 +245,26 @@ enum DiscoverAiring {
         if let work = item.tmdb { DiscoverDetailView(item: item.catalogItem(work)) } else { DiscoverAiringTitleView(item: item) }
     }
 
+    /// The list's own score as a badge: TMDB's for TMDB's series, Bangumi's for Bangumi's anime. The fallbacks' (Simkl,
+    /// TVmaze) have no badge; their titles show the other sites' scores only.
+    static func ownScores(_ item: TMDBCalendar.Item, source: String?) -> (tmdb: Double?, bangumi: Double?) {
+        switch source {
+        case "tmdb": (item.rating, nil)
+        case "bangumi": (nil, item.rating)
+        default: (nil, nil)
+        }
+    }
+
     #if os(tvOS)
     /// A title for the TV's native shelf.
-    static func entry(_ item: TMDBCalendar.Item, next: Bool) -> DiscoverTVNativeShelf.Entry {
-        DiscoverTVNativeShelf.Entry(key: item.id, title: item.title, detail: caption(item), image: item.cover, highlight: next)
+    static func entry(_ item: TMDBCalendar.Item, next: Bool, source: String?) -> DiscoverTVNativeShelf.Entry {
+        let own = ownScores(item, source: source)
+        let work = item.tmdb.map { item.catalogItem($0, rating: own.tmdb) }
+        // With TMDB's work its scores follow the caption, as badges (`Entry.ratingItem`); else Bangumi's alone.
+        let ratings = work == nil ? own.bangumi.flatMap(RatingValue.bangumi).map { [$0] } ?? [] : []
+        let detail = work == nil && ratings.isEmpty ? caption(item) : facts(item).joined(separator: " · ")
+        return DiscoverTVNativeShelf.Entry(key: item.id, title: item.title, detail: detail, image: item.cover,
+                                           highlight: next, ratingItem: work, ratings: ratings, bangumi: own.bangumi)
     }
     #endif
 
@@ -234,6 +287,8 @@ struct DiscoverAiringTile: View {
     let item: TMDBCalendar.Item
     var next = false
     var width: CGFloat = DiscoverLayout.posterWidth
+    /// The calendar's source (`TMDBCalendar.Week.source`), which says whose score the item's own is.
+    var source: String? = nil
     var body: some View {
         #if os(tvOS)
         VStack(spacing: 5) {
@@ -242,7 +297,7 @@ struct DiscoverAiringTile: View {
                 .coverOverlay(alignment: .topLeading) { badge.padding(12) }
             VStack(spacing: 0) {
                 Text(item.title).font(.system(size: DiscoverLayout.caption))
-                Text(DiscoverAiring.caption(item)).font(.system(size: DiscoverLayout.secondary, weight: .medium))
+                caption.font(.system(size: DiscoverLayout.secondary, weight: .medium))
                     .foregroundStyle(next ? Brand.accent : .white.opacity(0.5))
             }.lineLimit(1).cardCaption()
         }.frame(width: width)
@@ -255,13 +310,36 @@ struct DiscoverAiringTile: View {
                 .overlay(alignment: .topLeading) { badge.padding(6) }
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.title).font(.system(size: DiscoverLayout.caption)).lineLimit(1)
-                Text(DiscoverAiring.caption(item)).lineLimit(1)
+                caption.lineLimit(1)
                     .font(.system(size: DiscoverLayout.secondary, design: .rounded)).monospacedDigit()
                     .foregroundStyle(next ? AnyShapeStyle(Brand.accent) : AnyShapeStyle(.primary.opacity(0.56)))
             }.frame(maxWidth: .infinity, alignment: .leading).frame(height: DiscoverLayout.captionHeight)
         }
         .accessibilityElement(children: .combine)
         #endif
+    }
+
+    @ViewBuilder private var caption: some View {
+        let own = DiscoverAiring.ownScores(item, source: source)
+        let color = next ? Brand.accent : .primary.opacity(0.56)
+        if let work = item.tmdb {
+            // When and which episode, then the scores, on the one line Discover's cards share: the episode gives way first.
+            scoresLine(CatalogRatings(item: item.catalogItem(work, rating: own.tmdb), size: DiscoverLayout.secondary, compact: true,
+                                      facts: DiscoverAiring.facts(item), factsColor: color, bangumi: own.bangumi))
+        } else if let bangumi = own.bangumi.flatMap(RatingValue.bangumi) {
+            scoresLine(CardFactsLine(facts: DiscoverAiring.facts(item), values: [bangumi], size: DiscoverLayout.secondary, factsColor: color))
+        } else {
+            Text(DiscoverAiring.caption(item))
+        }
+    }
+
+    private func scoresLine(_ line: some View) -> some View {
+        line
+            #if os(tvOS)
+            .frame(minHeight: DiscoverLayout.secondary + 4)
+            #else
+            .frame(height: DiscoverLayout.secondary + 4)
+            #endif
     }
 
     @ViewBuilder private var badge: some View {
@@ -439,9 +517,11 @@ extension TMDBCalendar.Region {
 }
 
 extension TMDBCalendar.Item {
-    /// Enough of a catalog card for the detail page, which loads the rest itself.
-    func catalogItem(_ work: TMDBCalendar.Work) -> TMDBCatalog.Item {
+    /// Enough of a catalog card for the detail page, which loads the rest itself. `rating` is TMDB's score when the
+    /// calendar has it; an anime's own is Bangumi's (or Simkl's), not TMDB's, so by default it is left out.
+    func catalogItem(_ work: TMDBCalendar.Work, rating: Double?) -> TMDBCatalog.Item {
         TMDBCatalog.Item(id: work.id, mediaType: work.type, name: title, originalName: originalTitle, year: nil, overview: overview ?? "",
-                         poster: cover, backdrop: nil, rating: rating, genreIDs: [])
+                         poster: cover, backdrop: nil, rating: rating, genreIDs: [], ratings: ratings)
     }
+    func catalogItem(_ work: TMDBCalendar.Work) -> TMDBCatalog.Item { catalogItem(work, rating: bangumi == nil ? rating : nil) }
 }

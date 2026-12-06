@@ -18,6 +18,11 @@ public struct NovelSource: Codable, Hashable, Sendable, Identifiable {
     public var explorable: Bool
     /// Whether the list itself marks it as switched off (`enabled: false`).
     public var disabledByList: Bool
+    /// An audio source (`bookSourceType` 1, 听书): its chapters are sounds, which play in the music player (#1130).
+    public var isAudio: Bool
+    /// Whether it signs in: with a form (`loginUi`), or on a web page (`loginUrl` an address). A login script
+    /// with no form has nothing to ask, as in Legado.
+    public var signsIn: Bool
     /// The source object, as JSON text.
     public var json: String
     /// The JSON's checksum: a changed source restarts its runtime.
@@ -28,9 +33,10 @@ public struct NovelSource: Codable, Hashable, Sendable, Identifiable {
         guard let key = Self.string(object["bookSourceUrl"])?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty,
               JSONSerialization.isValidJSONObject(object),
               let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return nil }
-        // 0 = text. Audio (1), image (2) and file (3) sources aren't read here.
-        if let type = object["bookSourceType"] as? NSNumber, type.intValue != 0 { return nil }
-        if let type = Self.string(object["bookSourceType"]), let value = Int(type), value != 0 { return nil }
+        // 0 = text, 1 = audio. Image (2) and file (3) sources aren't read here.
+        let type = (object["bookSourceType"] as? NSNumber)?.intValue ?? Self.string(object["bookSourceType"]).flatMap { Int($0) } ?? 0
+        guard type == 0 || type == 1 else { return nil }
+        isAudio = type == 1
         self.key = key
         name = Self.string(object["bookSourceName"]).flatMap { $0.isEmpty ? nil : $0 } ?? key
         group = Self.string(object["bookSourceGroup"]) ?? ""
@@ -38,6 +44,9 @@ public struct NovelSource: Codable, Hashable, Sendable, Identifiable {
         searchable = !(Self.string(object["searchUrl"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         explorable = (object["enabledExplore"] as? Bool ?? true) && !(Self.string(object["exploreUrl"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         disabledByList = (object["enabled"] as? Bool) == false
+        let form = (Self.string(object["loginUi"]) ?? "").filter { !$0.isWhitespace }
+        let login = (Self.string(object["loginUrl"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        signsIn = !(form.isEmpty || form == "[]") || (login.lowercased().hasPrefix("http") && !login.contains(where: \.isWhitespace))
         json = String(decoding: data, as: UTF8.self)
         revision = PluginChecksum.sha256(data)
     }
@@ -81,12 +90,15 @@ public struct NovelBook: Codable, Hashable, Sendable, Identifiable {
     public var tocURL: String
     /// Legado's `book.variable`: what a source keeps with the book (`book.putVariable`, `@put`).
     public var variables: [String: String]
+    /// From an audio source (听书, #1130): its chapters play in the music player.
+    public var isAudio: Bool
     public var id: String { sourceKey + "@" + url }
 
     public init(sourceKey: String, url: String, name: String, author: String = "", kind: String = "", intro: String = "", cover: String = "",
-                lastChapter: String = "", wordCount: String = "", tocURL: String = "", variables: [String: String] = [:]) {
+                lastChapter: String = "", wordCount: String = "", tocURL: String = "", variables: [String: String] = [:], isAudio: Bool = false) {
         self.sourceKey = sourceKey; self.url = url; self.name = name; self.author = author; self.kind = kind; self.intro = intro
         self.cover = cover; self.lastChapter = lastChapter; self.wordCount = wordCount; self.tocURL = tocURL; self.variables = variables
+        self.isAudio = isAudio
     }
 
     public init(from decoder: any Decoder) throws {
@@ -95,6 +107,7 @@ public struct NovelBook: Codable, Hashable, Sendable, Identifiable {
         sourceKey = text(.sourceKey); url = text(.url); name = text(.name); author = text(.author); kind = text(.kind)
         intro = text(.intro); cover = text(.cover); lastChapter = text(.lastChapter); wordCount = text(.wordCount); tocURL = text(.tocURL)
         variables = ((try? c.decodeIfPresent([String: String].self, forKey: .variables)) ?? nil) ?? [:]
+        isAudio = ((try? c.decodeIfPresent(Bool.self, forKey: .isAudio)) ?? nil) ?? false
     }
 
     /// The cover's address and the headers its source asks for: Legado writes them as `url,{"headers":{…}}`.
@@ -116,11 +129,28 @@ public struct NovelBook: Codable, Hashable, Sendable, Identifiable {
         return (url, headers)
     }
 
-    /// The same title by the same author, whichever source lists it: how search merges results.
-    public var match: String { Self.normalized(name) + "|" + Self.normalized(author) }
+    /// The same title by the same author, whichever source lists it: how search merges results. An audiobook is
+    /// another book than the text of the same title, on the shelf too.
+    public var match: String { Self.normalized(name) + "|" + Self.normalizedAuthor(author) + (isAudio ? "|audio" : "") }
+
+    /// The same book from another source, even when the sources spell the author differently or one leaves it out
+    /// (#2308, #2315): the same title (an audiobook apart), and authors that agree — or one side has none.
+    public func sameBook(as other: NovelBook) -> Bool {
+        guard isAudio == other.isAudio, Self.normalized(name) == Self.normalized(other.name) else { return false }
+        let mine = Self.normalizedAuthor(author), theirs = Self.normalizedAuthor(other.author)
+        return mine == theirs || mine.isEmpty || theirs.isEmpty
+    }
 
     static func normalized(_ text: String) -> String {
         text.lowercased().filter { !$0.isWhitespace && !$0.isPunctuation && !$0.isSymbol }
+    }
+
+    /// An author as sources spell it: "作者：张三", "张三著" and "张三" are the same person (#2308).
+    static func normalizedAuthor(_ text: String) -> String {
+        var author = normalized(text)
+        if author.hasPrefix("作者") { author = String(author.dropFirst(2)) }
+        for suffix in ["编著", "著者", "原著", "著"] where author.hasSuffix(suffix) { author = String(author.dropLast(suffix.count)); break }
+        return author
     }
 }
 
@@ -152,6 +182,57 @@ public struct NovelChapter: Codable, Hashable, Sendable, Identifiable {
         isVip = ((try? c.decodeIfPresent(Bool.self, forKey: .isVip)) ?? nil) ?? false
         tag = ((try? c.decodeIfPresent(String.self, forKey: .tag)) ?? nil) ?? ""
         variables = ((try? c.decodeIfPresent([String: String].self, forKey: .variables)) ?? nil) ?? [:]
+    }
+}
+
+/// A source's sign-in form (Legado's `loginUi`) and what it holds now.
+public struct NovelSignInForm: Codable, Hashable, Sendable {
+    public struct Field: Codable, Hashable, Sendable {
+        public var name: String
+        /// `text`, `password`, `select`, `toggle` (choices, as `select`), `button` or `label`.
+        public var type: String
+        /// A button's script or web page; a toggle's script run when it changes.
+        public var action: String?
+        /// A select's or toggle's choices.
+        public var chars: [String]
+        public init(name: String, type: String, action: String? = nil, chars: [String] = []) { self.name = name; self.type = type; self.action = action; self.chars = chars }
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            name = ((try? c.decodeIfPresent(String.self, forKey: .name)) ?? nil) ?? ""
+            type = ((try? c.decodeIfPresent(String.self, forKey: .type)) ?? nil) ?? "text"
+            action = (try? c.decodeIfPresent(String.self, forKey: .action)) ?? nil
+            chars = ((try? c.decodeIfPresent([String].self, forKey: .chars)) ?? nil) ?? []
+        }
+    }
+    public var rows: [Field]
+    /// Each field's value, by its name: what was saved, else its default.
+    public var values: [String: String]
+    /// With no form: the web page the source signs in on.
+    public var web: String?
+    public var signedIn: Bool
+    public init(rows: [Field], values: [String: String], web: String? = nil, signedIn: Bool = false) { self.rows = rows; self.values = values; self.web = web; self.signedIn = signedIn }
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        rows = ((try? c.decodeIfPresent([Field].self, forKey: .rows)) ?? nil) ?? []
+        values = ((try? c.decodeIfPresent([String: String].self, forKey: .values)) ?? nil) ?? [:]
+        web = (try? c.decodeIfPresent(String.self, forKey: .web)) ?? nil
+        signedIn = ((try? c.decodeIfPresent(Bool.self, forKey: .signedIn)) ?? nil) ?? false
+    }
+}
+
+/// What signing in, or a form's button, came to.
+public struct NovelSignInOutcome: Codable, Hashable, Sendable {
+    /// What the source's script said (`java.toast`).
+    public var said: [String]
+    /// Values the script put in the form (`java.upLoginData`).
+    public var values: [String: String]?
+    /// A web page the button opens.
+    public var open: String?
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        said = ((try? c.decodeIfPresent([String].self, forKey: .said)) ?? nil) ?? []
+        values = (try? c.decodeIfPresent([String: String].self, forKey: .values)) ?? nil
+        open = (try? c.decodeIfPresent(String.self, forKey: .open)) ?? nil
     }
 }
 

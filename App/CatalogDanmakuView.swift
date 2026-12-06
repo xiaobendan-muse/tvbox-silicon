@@ -51,7 +51,9 @@ import UniformTypeIdentifiers
     var overridesSourceComments: Bool { !comments.isEmpty && (manuallySelected || selectedOverridesSource) }
 
     private struct Preferences: Equatable {
-        let server: String
+        /// In the order automatic matching asks them (#1408); the first is the one the settings call the server.
+        let servers: [String]
+        var server: String { servers[0] }
         let preferredSource: DanmakuProvider
         let automatic: Bool
         let dmkuServer: String
@@ -59,7 +61,7 @@ import UniformTypeIdentifiers
         var overridesSource: Bool { DanmakuService.isCustomServer(server) || preferredSource != .automatic }
         static func load() -> Self {
             let defaults = UserDefaults.standard
-            return Self(server: DanmakuService.server(), preferredSource: DanmakuService.preferredSource(),
+            return Self(servers: DanmakuService.servers(), preferredSource: DanmakuService.preferredSource(),
                         automatic: defaults.object(forKey: DanmakuService.automaticKey) == nil || defaults.bool(forKey: DanmakuService.automaticKey),
                         dmkuServer: defaults.string(forKey: "danmakuDmkuServer") ?? "https://dmku.hls.one/",
                         officialLookup: defaults.object(forKey: DanmakuService.officialLookupKey) == nil || defaults.bool(forKey: DanmakuService.officialLookupKey))
@@ -69,6 +71,7 @@ import UniformTypeIdentifiers
                             dmkuServer: URL(string: dmkuServer) ?? URL(string: "https://dmku.hls.one/")!,
                             officialLookup: officialLookup, preferredSource: preferredSource)
         }
+        func chain() -> DanmakuChain { DanmakuChain(servers.map { resolver(server: $0) }) }
     }
 
     override init() {
@@ -107,20 +110,20 @@ import UniformTypeIdentifiers
         opacity = defaults.object(forKey: DanmakuStyle.opacityKey) as? Double ?? DanmakuStyle.standardOpacity
         fontSize = defaults.object(forKey: DanmakuStyle.fontSizeKey) as? Double ?? DanmakuStyle.standardFontSize
         synchronizingPreferences = false
-        let serviceChanged = updated.server != previous.server || updated.preferredSource != previous.preferredSource
+        let serviceChanged = updated.servers != previous.servers || updated.preferredSource != previous.preferredSource
             || updated.dmkuServer != previous.dmkuServer || updated.officialLookup != previous.officialLookup
         if serviceChanged || (retry && automatic) {
             cancelAutomatic()
             if retry, let context = automaticContext {
-                let resolver = updated.resolver()
-                resolver.forget(context); resolver.forgetUnreachableServers()
+                let chain = updated.chain()
+                chain.forget(context); chain.forgetUnreachableServers()
             }
             resetComments(); resumeAutomatic()
         } else if (wasEnabled && !enabled) || (previous.automatic && !automatic) {
             // Only when one was just switched off: any other key changing (a display setting, a system write) must
             // not cancel an episode being loaded by hand while matching is off, or reset its state to idle.
             cancelAutomatic()
-        } else if (!wasEnabled || !previous.automatic) && comments.isEmpty {
+        } else if ((enabled && !wasEnabled) || (automatic && !previous.automatic)) && comments.isEmpty {
             resumeAutomatic()
         }
     }
@@ -155,14 +158,14 @@ import UniformTypeIdentifiers
         // source's own comments too; then only the pick is followed and nothing is searched. Before, only the episode
         // picked had comments (#963).
         let searches = automatic && (!usesSourceComments || settings.overridesSource)
-        let resolver = settings.resolver()
-        guard searches || resolver.hasPick(for: context) else { return }
-        currentResolver = resolver
+        let chain = settings.chain()
+        guard searches || chain.hasPick(for: context) else { return }
+        currentResolver = nil
         let active = generation
         automaticState = "searching"
         automaticTask = Task { [weak self] in
             do {
-                let result = try await resolver.resolve(context, first: settings.overridesSource ? nil : CatPawDanmaku.comments, savedOnly: !searches)
+                let result = try await chain.resolve(context, first: settings.overridesSource ? nil : CatPawDanmaku.comments, savedOnly: !searches)
                 try Task.checkCancellation()
                 guard let self, self.generation == active, self.enabled, self.automatic || !searches, Preferences.load() == settings else { return }
                 self.comments = result.comments
@@ -192,30 +195,31 @@ import UniformTypeIdentifiers
         guard let context, settings.automatic, enabled, allowsAutomatic,
               !usesSourceComments || settings.overridesSource else { return }
         let active = generation, ticket = MediaCache.shared.ticket()
-        let automaticTask = automaticTask, resolver = settings.resolver()
+        let automaticTask = automaticTask, chain = settings.chain()
         prefetchTask = Task { [weak self] in
             await automaticTask?.value
             guard !Task.isCancelled, self?.generation == active, self?.comments.isEmpty == false else { return }
             try? await Task.sleep(for: .seconds(3))
             guard !Task.isCancelled, self?.generation == active, Preferences.load() == settings else { return }
-            _ = try? await resolver.resolve(context, ticket: ticket, first: settings.overridesSource ? nil : CatPawDanmaku.comments)
+            _ = try? await chain.resolve(context, ticket: ticket, first: settings.overridesSource ? nil : CatPawDanmaku.comments)
         }
     }
 
     func retryAutomatic() {
-        let settings = Preferences.load(), resolver = settings.resolver()
-        if let context = automaticContext { resolver.forget(context) }
-        resolver.forgetUnreachableServers()
+        let chain = Preferences.load().chain()
+        if let context = automaticContext { chain.forget(context) }
+        chain.forgetUnreachableServers()
         cancelAutomatic(); resetComments(); resumeAutomatic()
     }
 
     func load(_ episode: CatalogDanmakuEpisode, anime: CatalogDanmakuAnime, client: CatalogDanmakuClient, siblings: [CatalogDanmakuEpisode] = []) async throws {
-        cancelAutomatic()
         let settings = Preferences.load(), resolver = settings.resolver(server: client.server.absoluteString)
         let active = generation
         let comments = try await client.comments(episode)
         try Task.checkCancellation()
         guard generation == active, Preferences.load() == settings else { throw CancellationError() }
+        guard !comments.isEmpty else { throw TVError.unsupported(L10n.text("No danmaku found. Try another title or server.")) }
+        cancelAutomatic()
         let ticket = automaticContext.map { resolver.invalidateEpisodes(for: $0) } ?? MediaCache.shared.ticket()
         self.comments = comments; track = anime.title + " · " + episode.title
         let platform = episode.source.isEmpty ? anime.source : episode.source
@@ -240,15 +244,36 @@ import UniformTypeIdentifiers
                     title: $0.title, page: $0.url, id: $0.id, source: $0.source) }, animeID: anime.id, source: platform),
                 for: context, ticket: ticket, picked: true)
         }
-        offset = 0; revision = UUID(); automaticState = comments.isEmpty ? "unmatched" : "loaded"; enabled = true
+        if let context = automaticContext, !siblings.isEmpty {
+            // Picked on this server: one picked on another before no longer goes first (`DanmakuChain`).
+            for other in settings.chain().resolvers where other.dandanServer != resolver.dandanServer { other.forgetPick(context) }
+        }
+        offset = 0; revision = UUID(); automaticState = "loaded"; enabled = true
+    }
+
+    /// Comments for an episode page the viewer pasted, from `server` (#1089).
+    func load(page: String, server: String) async throws {
+        let settings = Preferences.load(), resolver = settings.resolver(server: server)
+        let active = generation
+        let result = try await resolver.comments(page: page)
+        try Task.checkCancellation()
+        guard generation == active, Preferences.load() == settings else { throw CancellationError() }
+        guard !result.comments.isEmpty else { throw TVError.unsupported(L10n.text("No comments were found for this link.")) }
+        cancelAutomatic()
+        let ticket = automaticContext.map { resolver.invalidateEpisodes(for: $0) } ?? MediaCache.shared.ticket()
+        comments = result.comments; track = result.track; source = result.source
+        fromCache = false; manuallySelected = true; selectedOverridesSource = true; currentResolver = resolver
+        cacheCurrent(resolver: resolver, ticket: ticket)
+        offset = 0; revision = UUID(); automaticState = "loaded"; enabled = true
     }
 
     func clear(keepingContext: Bool = false) {
         cancelAutomatic()
         if keepingContext, let context = automaticContext {
-            // Cleared by hand: the show's next episodes no longer follow the pick either.
-            let resolver = currentResolver ?? Preferences.load().resolver()
-            resolver.forget(context); resolver.forgetPick(context)
+            // Cleared by hand: the show's next episodes no longer follow the pick either, on any server.
+            let chain = Preferences.load().chain()
+            chain.forget(context); chain.forgetPick(context)
+            currentResolver?.forget(context); currentResolver?.forgetPick(context)
         }
         if !keepingContext { automaticContext = nil; usesSourceComments = false; allowsAutomatic = true }
         resetComments()
@@ -264,11 +289,12 @@ import UniformTypeIdentifiers
         let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         guard size <= CatalogDanmakuParser.maximumBytes else { throw TVError.unsupported(L10n.text("The danmaku file is too large.")) }
         let parsed = try CatalogDanmakuParser.parse(Data(contentsOf: url, options: .mappedIfSafe))
+        guard !parsed.isEmpty else { throw TVError.unsupported(L10n.text("No matching episode has comments.")) }
         cancelAutomatic()
         comments = parsed; track = url.deletingPathExtension().lastPathComponent
         source = L10n.text("Imported file"); fromCache = false; manuallySelected = true; selectedOverridesSource = true
         let resolver = Preferences.load().resolver(); currentResolver = resolver; cacheCurrent(resolver: resolver)
-        offset = 0; revision = UUID(); automaticState = parsed.isEmpty ? "unmatched" : "loaded"; enabled = true
+        offset = 0; revision = UUID(); automaticState = "loaded"; enabled = true
     }
     private func cacheCurrent(resolver: DanmakuResolver, ticket: MediaCache.Ticket? = nil) {
         guard let context = automaticContext, !comments.isEmpty else { return }
@@ -277,7 +303,7 @@ import UniformTypeIdentifiers
     }
 }
 
-#if !os(tvOS)
+/// Finding comments by hand over the playing video. On Apple TV it opens from the player's Danmaku menu (#1089).
 struct CatalogDanmakuSettingsView: View {
     let model: CatalogDanmakuModel
     let channelName: String
@@ -294,13 +320,19 @@ struct CatalogDanmakuSettingsView: View {
     @State private var work: Task<Void, Never>?
     @State private var workGeneration = UUID()
     @State private var showsImporter = false
+    /// The servers in Settings, and the one searched here (#1408).
+    @State private var servers = DanmakuService.servers()
+    @State private var searchServer = DanmakuService.servers()[0]
+    @State private var link = ""
 
     var body: some View {
         @Bindable var model = model
         NavigationStack {
             ScrollViewReader { proxy in
                 Form {
+                    #if !os(tvOS)
                     DanmakuServiceSettings()
+                    #endif
                     Section {
                         Text(status).font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("danmaku.status")
                         Button(L10n.text("Retry automatic matching")) { cancelWork(); model.retryAutomatic() }.disabled(model.context == nil)
@@ -308,9 +340,13 @@ struct CatalogDanmakuSettingsView: View {
                             Text(model.track).font(.subheadline)
                             Text(model.source + (model.fromCache ? " · " + L10n.text("From local cache") : "")).font(.caption).foregroundStyle(.secondary)
                             Text(L10n.text("Loaded %lld comments", model.comments.count)).foregroundStyle(.secondary)
+                            #if os(tvOS)
+                            Text(L10n.text("Time Offset: %@ s", String(format: "%+.1f", model.offset)))
+                            #else
                             Stepper(value: $model.offset, in: -300...300, step: 0.5) {
                                 Text(L10n.text("Time Offset: %@ s", String(format: "%+.1f", model.offset)))
                             }
+                            #endif
                             HStack {
                                 Button(L10n.text("Advance 5 s")) { shift(by: -5) }
                                 Button(L10n.text("Advance 0.5 s")) { shift(by: -0.5) }
@@ -326,10 +362,39 @@ struct CatalogDanmakuSettingsView: View {
                         }
                     } header: { Text(L10n.text("Current Danmaku")) }
                     Section {
+                        if servers.count > 1 {
+                            #if os(tvOS)
+                            // A form Picker pushes its own selection list on the TV, and pushing one over
+                            // the player's controls closed the whole overlay mid-choice (#3647). A row that
+                            // steps through the servers in place, as Settings > Danmaku does, stays put.
+                            Button {
+                                searchServer = servers[((servers.firstIndex(of: searchServer) ?? 0) + 1) % servers.count]
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(L10n.text("Search On"))
+                                    Text(DanmakuService.title(for: searchServer)).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            .accessibilityIdentifier("danmaku.searchServer")
+                            #else
+                            Picker(L10n.text("Search On"), selection: $searchServer) {
+                                ForEach(servers, id: \.self) { Text(DanmakuService.title(for: $0)).tag($0) }
+                            }
+                            .accessibilityIdentifier("danmaku.searchServer")
+                            #endif
+                        }
+                        #if os(tvOS)
+                        // On tvOS the row focuses as a unit, so the field never got its own focus and the
+                        // pre-filled title could not be edited — only the Search button worked (#3427).
+                        // Separate rows so focus can land on the field itself.
+                        TextField(L10n.text("Video title"), text: $keyword).onSubmit { search() }.accessibilityIdentifier("danmaku.keyword")
+                        Button(L10n.text("Search")) { search() }.disabled(busy || keyword.trimmingCharacters(in: .whitespaces).isEmpty).accessibilityIdentifier("danmaku.search")
+                        #else
                         HStack {
                             TextField(L10n.text("Video title"), text: $keyword).onSubmit { search() }.accessibilityIdentifier("danmaku.keyword")
                             Button(L10n.text("Search")) { search() }.disabled(busy || keyword.trimmingCharacters(in: .whitespaces).isEmpty).accessibilityIdentifier("danmaku.search")
                         }
+                        #endif
                         if busy { ProgressView(L10n.text("Loading…")) }
                         if let error { Text(error).foregroundStyle(.red).font(.callout) }
                         if let anime = selectedAnime {
@@ -361,13 +426,37 @@ struct CatalogDanmakuSettingsView: View {
                     } header: { Text(L10n.text("Find Danmaku")) }
                       footer: { Text(L10n.text("Search sends only the title to the selected danmaku service. Choose the correct season and episode; some videos have no comments.")) }
                     Section {
+                        TextField(L10n.text("Episode page address"), text: $link)
+                            .autocorrectionDisabled()
+                            #if !os(macOS)
+                            .textInputAutocapitalization(.never).keyboardType(.URL)
+                            #endif
+                            .onSubmit { loadLink() }
+                            .accessibilityIdentifier("danmaku.link")
+                        Button(L10n.text("Load from Link")) { loadLink() }
+                            .disabled(busy || link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .accessibilityIdentifier("danmaku.link.load")
+                    } header: { Text(L10n.text("Episode Link")) }
+                      footer: { Text(L10n.text("Paste the episode's page from iQIYI, Tencent Video, Youku, Mango TV or Bilibili. The link is sent to the selected danmaku service to fetch its comments.")) }
+                    #if !os(tvOS)
+                    Section {
                         Button(L10n.text("Import Danmaku File")) { showsImporter = true }.disabled(busy)
                     } footer: { Text(L10n.text("Import Bilibili XML or Dandanplay JSON from Files. Imported comments do not require a network connection.")) }
+                    #endif
                 }
                 // Grouped forms scroll on Mac, including a show with thousands of episodes.
                 .formStyle(.grouped)
+                #if os(tvOS)
+                // Full screen, the screen's safe area keeps the rows in from the sides. The player's Find Danmaku tab
+                // has none, so the rows ran to its edges and a focused row's plate and first letters were cut off
+                // (12-03). contentMargins shifted the rows right instead of narrowing them, and hid the headers.
+                .safeAreaPadding(.horizontal, 60)
+                #endif
                 .navigationTitle(L10n.text("Danmaku"))
+                #if !os(tvOS)
+                // The remote's Back closes it on Apple TV.
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L10n.text("Done")) { dismiss() } } }
+                #endif
                 #if DEBUG
                 .task {
                     let pick = UserDefaults.standard.integer(forKey: "qaDanmakuSearch")
@@ -389,11 +478,18 @@ struct CatalogDanmakuSettingsView: View {
         .onDisappear { cancelWork() }
         .onChange(of: server) { _, _ in resetSearch() }
         .onChange(of: preferredSource) { _, _ in resetSearch() }
-        .onReceive(NotificationCenter.default.publisher(for: DanmakuService.changed)) { _ in resetSearch() }
+        .onChange(of: searchServer) { _, _ in resetSearch() }
+        .onReceive(NotificationCenter.default.publisher(for: DanmakuService.changed)) { _ in
+            servers = DanmakuService.servers()
+            if !servers.contains(searchServer) { searchServer = servers[0] }
+            resetSearch()
+        }
+        #if !os(tvOS)
         .fileImporter(isPresented: $showsImporter, allowedContentTypes: [.xml, .json]) { result in
             do { try model.importFile(result.get()); dismiss() }
             catch { self.error = error.localizedDescription }
         }
+        #endif
     }
 
     private var status: String {
@@ -415,13 +511,20 @@ struct CatalogDanmakuSettingsView: View {
     private func resetSearch() {
         cancelWork(); animes = []; episodes = []; selectedAnime = nil; searched = false; error = nil
     }
-    private func perform(_ operation: @escaping @MainActor () async throws -> Void) {
+    private func perform(onSuccess: (@MainActor () -> Void)? = nil, _ operation: @escaping @MainActor () async throws -> Void) {
         cancelWork(); busy = true; error = nil
         let active = workGeneration
         work = Task { @MainActor in
-            do { try await operation() }
-            catch { if !Task.isCancelled, workGeneration == active { self.error = error.localizedDescription } }
-            if !Task.isCancelled, workGeneration == active { busy = false; work = nil }
+            defer { if workGeneration == active { busy = false; work = nil } }
+            do {
+                try Task.checkCancellation()
+                try await operation()
+                if !Task.isCancelled, workGeneration == active { onSuccess?() }
+            } catch {
+                if !Task.isCancelled, workGeneration == active, !(error is CancellationError), (error as? URLError)?.code != .cancelled {
+                    self.error = error.localizedDescription
+                }
+            }
         }
     }
     private func search() {
@@ -429,14 +532,14 @@ struct CatalogDanmakuSettingsView: View {
         let query = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return }
         selectedAnime = nil; episodes = []; animes = []; searched = true
-        let address = DanmakuService.server(), source = source
+        let address = searchServer, source = source
         perform {
             let results = try await CatalogDanmakuClient(address: address).search(query, source: source)
             try Task.checkCancellation(); animes = results
         }
     }
     private func select(_ anime: CatalogDanmakuAnime) {
-        let address = DanmakuService.server()
+        let address = searchServer
         perform {
             let results = try await CatalogDanmakuClient(address: address).episodes(anime)
             try Task.checkCancellation(); episodes = results; selectedAnime = anime
@@ -444,8 +547,15 @@ struct CatalogDanmakuSettingsView: View {
         }
     }
     private func load(_ episode: CatalogDanmakuEpisode, anime: CatalogDanmakuAnime) {
-        let address = DanmakuService.server()
-        perform { try await model.load(episode, anime: anime, client: CatalogDanmakuClient(address: address), siblings: episodes); dismiss() }
+        let address = searchServer
+        perform(onSuccess: { dismiss() }) {
+            try await model.load(episode, anime: anime, client: CatalogDanmakuClient(address: address), siblings: episodes)
+        }
+    }
+    private func loadLink() {
+        guard !busy else { return }
+        let text = link.trimmingCharacters(in: .whitespacesAndNewlines), server = searchServer
+        guard !text.isEmpty else { return }
+        perform(onSuccess: { dismiss() }) { try await model.load(page: text, server: server) }
     }
 }
-#endif

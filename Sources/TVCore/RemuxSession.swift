@@ -33,10 +33,35 @@ final class RemuxSession: @unchecked Sendable {
     static let ahead: Int64 = 60_000_000
     let id = UUID().uuidString.lowercased()
     let source: RemuxSource
+    /// What the plan is made for; nil for this device (`device()`). Tests name one: a Mac's display decides HDR.
+    private let device: RemuxPlan.Device?
+    /// Fails to open rather than convert the picture: the file plays as it is then (`Remux.open`).
+    private let copyingPicture: Bool
     private(set) var plan: RemuxPlan!
     private(set) var master = ""
+    /// The segments as a trick-play playlist, when `qaIFramePlaylist` asks for one and the plan can give it
+    /// (`RemuxPlan.iFramePlaylist`). Served beside the master, which names it (Docs/fast-forward-plan.md).
+    private(set) var iFrames: String?
     /// The master playlist's picture attributes (`RemuxPlan.variantSummary`), for a failure report.
     var variant: String? { condition.withLock { RemuxPlan.variantSummary(master) } }
+
+    /// `-qaIFramePlaylist 1`: offer AVPlayer an I-frame playlist, so 3× and 4× stop being capped at 2× on a
+    /// repackaged file. Off by default: a stream AVPlayer takes the playlist for but can't scan would play as the
+    /// slideshow the 2× ceiling stopped (#2550, #2679), so it is measured on a real file first.
+    static var trickPlay: Bool {
+        #if DEBUG
+        UserDefaults.standard.bool(forKey: "qaIFramePlaylist")
+        #else
+        false
+        #endif
+    }
+
+    /// The master playlist, and the trick-play one beside it.
+    private func makePlaylists() {
+        master = plan.masterPlaylist(codecs: codecs, supplemental: initializations[0].flatMap(plan.supplementalCodec),
+                                     fastForward: Self.trickPlay)
+        iFrames = Self.trickPlay ? plan.iFramePlaylist() : nil
+    }
     private(set) var playlists: [Int: String] = [:]
     private(set) var initializations: [Int: Data] = [:]
     private(set) var format = ""
@@ -54,6 +79,9 @@ final class RemuxSession: @unchecked Sendable {
     private var translationFailed = false
     private struct Translation { var source: Int, language: Locale.Language, translator: any SubtitleTranslating }
     private var codecs: [Int: String] = [:]
+    /// Where the item's clock starts on the file's: the picture's first frame. AVPlayer counts a repackaged stream's
+    /// time from its video, not from the file's start, which is earlier when the sound (or a subtitle) starts before
+    /// the picture: libass and bitmap subtitles timed from the file's start showed that much late (#1422).
     private var startTime: Int64 = 0
     /// The ASS/SSA tracks the player draws itself through libass (#576 M3), by track: their raw events, header and
     /// the file's fonts, kept as segments are made. Set before the stream is served.
@@ -69,6 +97,58 @@ final class RemuxSession: @unchecked Sendable {
     /// Every cue of the file's own subtitles read so far, by track (#576). FFmpeg hands a cue to the segment it starts
     /// in; one that runs on into the next is carried there too, so a seek into its middle still shows it.
     private var embedded: [Int: [RemuxPlan.Cue]] = [:]
+    /// Search indexes over `embedded` and `external`, kept with their cues under `condition`.
+    private var textIndexes: [Int: RemuxTextSubtitleIndex] = [:]
+
+    var textSubtitles: [RemuxTextSubtitleTrack] {
+        condition.withLock {
+            guard !closed, let plan else { return [] }
+            let names = plan.subtitleNames()
+            return plan.tracks.indices.filter { plan.tracks[$0].kind == .subtitle }.enumerated().compactMap { position, track in
+                let stream = plan.tracks[track].stream
+                guard stream.isText, !RemuxPlan.bitmapCodecs.contains(stream.codec), translations[track] == nil,
+                      let name = names[track] else { return nil }
+                return RemuxTextSubtitleTrack(name: name, position: position, read: { [weak self] time in
+                    self?.texts(track: track, at: time) ?? []
+                }, window: { [weak self] from, to in
+                    self?.cues(track: track, from: from, to: to) ?? []
+                })
+            }
+        }
+    }
+
+    private func texts(track: Int, at time: Int64) -> [String] {
+        condition.withLock {
+            let (sourceTime, overflow) = time.addingReportingOverflow(startTime)
+            guard !closed, time >= 0, !overflow else { return [] }
+            subtitlesAsked = Date()
+            guard let cues = external[track] ?? embedded[track], let index = textIndexes[track] else { return [] }
+            return index.texts(at: sourceTime, in: cues)
+        }
+    }
+
+    private func cues(track: Int, from: Int64, to: Int64) -> [SubtitleDocument.Cue] {
+        condition.withLock {
+            guard !closed, let cues = external[track] ?? embedded[track] else { return [] }
+            let (start, end) = (from &+ startTime, to &+ startTime)
+            return cues.compactMap { cue in
+                guard cue.end > start, cue.start < end else { return nil }
+                let text = SubtitleDocument.plain(cue.text)
+                return text.isEmpty ? nil : SubtitleDocument.Cue(start: cue.start - startTime, end: cue.end - startTime, text: text)
+            }
+        }
+    }
+
+    /// Called with `condition` held when a segment or a seek has read more source cues.
+    @discardableResult private func remember(_ cues: [RemuxPlan.Cue], track: Int) -> [RemuxPlan.Cue] {
+        let previous = embedded[track] ?? []
+        guard !cues.isEmpty else { return previous }
+        let known = RemuxPlan.merged(previous, cues)
+        embedded[track] = known
+        if known.count != previous.count { textIndexes[track] = RemuxTextSubtitleIndex(known) }
+        return known
+    }
+
     /// Segments whose subtitle packets have been read.
     private var scanned: Set<Int> = []
     /// When AVPlayer last asked for a segment of the file's own subtitles: they are on.
@@ -89,11 +169,18 @@ final class RemuxSession: @unchecked Sendable {
     private let budget: Int
     /// Segments given up part-way for another one AVPlayer asked for.
     private(set) var abandoned = 0
+    /// Whether a segment couldn't be made because its Dolby Vision 5 picture couldn't be reshaped to SDR.
+    var dolbyVisionFailed: Bool { condition.withLock { reshapeFailed } }
+    private var reshapeFailed = false
+    /// Reads of the source that failed in a row; only the FFmpeg thread reads.
+    private var readFailures = FailureStreak(threshold: 3, base: 1, ceiling: 8)
 
     private struct Key: Hashable { var track: Int, segment: Int }
 
-    init(source: RemuxSource) {
+    init(source: RemuxSource, device: RemuxPlan.Device? = nil, copyingPicture: Bool = false) {
         self.source = source
+        self.device = device
+        self.copyingPicture = copyingPicture
         budget = Int(min(max(ProcessInfo.processInfo.physicalMemory / 24, 96 << 20), 384 << 20))
     }
 
@@ -121,18 +208,20 @@ final class RemuxSession: @unchecked Sendable {
     }
 
     /// Adds subtitle files as subtitles of the stream, before it is served. Their cues count from the start
-    /// of the picture, which is where the file's clock starts.
+    /// of the picture, which is where the item's clock starts (`startTime`).
     func add(_ files: [SubtitleFile.Track]) {
         guard !files.isEmpty else { return }
         condition.lock()
         defer { condition.unlock() }
         let start = startTime
         for (track, file) in zip(plan.addSubtitles(files), files) {
-            external[track] = file.cues.map { RemuxPlan.Cue(start: $0.start + start, end: $0.end + start, text: $0.text) }
+            let cues = file.cues.map { RemuxPlan.Cue(start: $0.start + start, end: $0.end + start, text: $0.text) }
+            external[track] = cues
+            textIndexes[track] = RemuxTextSubtitleIndex(cues)
             if let source = file.source { addedSources.insert(source) }
             playlists[track] = plan.mediaPlaylist(track: track)
         }
-        master = plan.masterPlaylist(codecs: codecs, supplemental: initializations[0].flatMap(plan.supplementalCodec))
+        makePlaylists()
         Diagnostics.shared.record(.info, "remux", "subtitle files=\(files.count) cues=\(files.map(\.cues.count))")
     }
 
@@ -155,7 +244,7 @@ final class RemuxSession: @unchecked Sendable {
                 translations[track] = Translation(source: source.track, language: source.language, translator: translator)
                 playlists[track] = plan.mediaPlaylist(track: track)
             }
-            master = plan.masterPlaylist(codecs: codecs, supplemental: initializations[0].flatMap(plan.supplementalCodec))
+            makePlaylists()
         }
         Diagnostics.shared.record(.info, "subtitles", "translations offered to=\(target.minimalIdentifier) from=\(sources.map { "\($0.track):\($0.language.minimalIdentifier)" })")
     }
@@ -181,7 +270,9 @@ final class RemuxSession: @unchecked Sendable {
         segment.join()
         if plan.tracks[track].kind == .audio { asked[track] = Date() }
         if plan.tracks[track].kind == .subtitle { subtitlesAsked = Date() }
-        latest = index
+        // Where AVPlayer plays: its picture and sound. It reads subtitle renditions far ahead (#1383), which would
+        // send the segments made ahead, and those kept, there instead.
+        else { latest = index }
         // A segment no one waits for gives way to this one, unless this one is made already: AVPlayer catching up
         // with the segments made ahead doesn't throw away the one being made.
         if let producing, producing != index, segment.state != .done, !segments.contains(where: { $0.key.segment == producing && $0.value.readers > 0 }) { abandon = true }
@@ -292,7 +383,7 @@ final class RemuxSession: @unchecked Sendable {
         self.input = input
         format = String(cString: tvm_format(input))
         var streams: [RemuxPlan.Stream] = []
-        var video: Int32 = -1
+        var video: Int32 = -1, videoStart: Int64 = -1
         // ASS headers by stream, and the attachments that are fonts: copied while the input holds them.
         var headers: [Int: Data] = [:], fonts: [StyledSubtitleFont] = [], fontBytes = 0
         // A Blu-ray's clips name no languages; its playlist names them by PID (#884).
@@ -302,7 +393,7 @@ final class RemuxSession: @unchecked Sendable {
             guard tvm_stream(input, index, &raw) == 0 else { continue }
             var stream = Self.stream(raw, index: Int(index))
             if stream.language.isEmpty, let language = languages[stream.pid] { stream.language = language }
-            if stream.kind == .video, video < 0, stream.width > 0 { video = index }
+            if stream.kind == .video, video < 0, stream.width > 0 { video = index; videoStart = raw.startTime }
             streams.append(stream)
             if stream.kind == .subtitle, ["ass", "ssa"].contains(stream.codec), let bytes = raw.extradata, raw.extradataSize > 0 {
                 headers[Int(index)] = Data(bytes: bytes, count: Int(raw.extradataSize))
@@ -322,10 +413,13 @@ final class RemuxSession: @unchecked Sendable {
                 _ = tvm_keyframes(input, video, &keyframes, count)
             }
         }
-        let device = Self.device()
+        let device = device ?? Self.device()
         guard let plan = RemuxPlan.make(streams: streams, keyframes: keyframes, start: tvm_start_time(input), duration: tvm_duration(input),
                                         size: source.length, device: device) else {
             throw TVError.unsupported(L10n.text("This media cannot be played. Try another channel or source."))
+        }
+        if copyingPicture, let video = plan.tracks.first, video.kind == .video, video.mode != .copy || video.toneMap {
+            throw TVError.unsupported("picture \(video.stream.codec) would be converted")
         }
         self.plan = plan
         let known = source, seconds = Double(tvm_duration(input)) / 1_000_000
@@ -347,7 +441,8 @@ final class RemuxSession: @unchecked Sendable {
             guard let decoder = tvm_bitmap_open(input, Int32(plan.tracks[track].stream.index)) else { continue }
             bitmapDecoders[track] = decoder
             let position = plan.tracks.indices.filter { plan.tracks[$0].kind == .subtitle }.firstIndex(of: track) ?? 0
-            let bitmap = BitmapSubtitleTrack(name: names[track] ?? "", position: position, videoSize: videoSize)
+            let bitmap = BitmapSubtitleTrack(name: names[track] ?? "", position: position, videoSize: videoSize,
+                                             isPGS: plan.tracks[track].stream.codec == "hdmv_pgs_subtitle")
             condition.withLock { bitmaps[track] = bitmap }
         }
         if !bitmapTracks.isEmpty {
@@ -360,7 +455,7 @@ final class RemuxSession: @unchecked Sendable {
         }
         guard let cursor = tvm_cursor_create(input, &tracks, Int32(tracks.count), Self.offset) else { throw TVError.unsupported("remux cursor") }
         self.cursor = cursor
-        startTime = tvm_start_time(input)
+        startTime = videoStart >= 0 ? videoStart : tvm_start_time(input)
         for (index, track) in plan.tracks.enumerated() where track.kind == .video || track.kind == .audio {
             let segment = RemuxSegment()
             writing = [index: segment]
@@ -371,10 +466,10 @@ final class RemuxSession: @unchecked Sendable {
             initializations[index] = data
             codecs[index] = plan.codec(track: index, initialization: data)
         }
-        master = plan.masterPlaylist(codecs: codecs, supplemental: initializations[0].flatMap(plan.supplementalCodec))
+        makePlaylists()
         for index in plan.tracks.indices where plan.tracks[index].kind != .other { playlists[index] = plan.mediaPlaylist(track: index) }
         let summary = plan.tracks.map { "\($0.stream.codec)\($0.mode == .copy ? "" : ">\($0.mode)")\($0.toneMap ? "(sdr)" : "")" }.joined(separator: ",")
-        Diagnostics.shared.record(.info, "remux", "open format=\(format) tracks=\(summary) segments=\(plan.segments) keyframes=\(keyframes.count) size=\(source.length) transfer=\(plan.tracks[0].stream.colorTransfer) hdr=\(device.hdr) ms=\(Int(Date().timeIntervalSince(began) * 1000))")
+        Diagnostics.shared.record(.info, "remux", "open format=\(format) tracks=\(summary) segments=\(plan.segments) keyframes=\(keyframes.count) size=\(source.length) transfer=\(plan.tracks[0].stream.colorTransfer) dovi=\(plan.tracks[0].stream.doviProfile).\(plan.tracks[0].stream.doviCompatibility) dv=\(plan.tracks[0].dolbyVision) hdr=\(device.hdr) ms=\(Int(Date().timeIntervalSince(began) * 1000))")
     }
 
     private struct Job { var segment: Int, active: [UInt8] }
@@ -455,14 +550,14 @@ final class RemuxSession: @unchecked Sendable {
         condition.lock()
         let gaveWay = abandon || closed
         if status < 0, abandon, !closed { abandoned += 1 }
+        if status == TVM_ERROR_DOLBY_VISION { reshapeFailed = true }
         producing = nil
         for (track, segment) in writing {
             let key = Key(track: track, segment: index)
             if status >= 0 {
                 if plan.tracks[track].kind == .subtitle {
                     // The segment's own lines and those of earlier segments still on screen in it, each with its whole timing.
-                    let known = RemuxPlan.merged(embedded[track] ?? [], cues[track] ?? [])
-                    embedded[track] = known
+                    let known = remember(cues[track] ?? [], track: track)
                     let carried = plan.cues(known, segment: index)
                     segment.append(Data(RemuxPlan.webVTT(carried, offset: Self.offset).utf8))
                     if translations.values.contains(where: { $0.source == track }) { sourceCues[key] = carried }
@@ -505,7 +600,7 @@ final class RemuxSession: @unchecked Sendable {
         let found = cues
         cues = [:]; writing = held
         guard status >= 0 else { return }
-        condition.withLock { for (track, list) in found { embedded[track] = RemuxPlan.merged(embedded[track] ?? [], list) } }
+        condition.withLock { for (track, list) in found { remember(list, track: track) } }
         Diagnostics.shared.record(.debug, "subtitles", "looked back segment=\(index) cues=\(found.values.map(\.count).reduce(0, +)) ms=\(Int(Date().timeIntervalSince(began) * 1000))")
     }
 
@@ -536,11 +631,18 @@ final class RemuxSession: @unchecked Sendable {
             if interrupted { task.cancel(); return -1 }
         }
         guard let data = result.data, !data.isEmpty else {
-            if let error = result.error, !interrupted, !(error is CancellationError) {
-                Diagnostics.shared.failure("remux", "read offset=\(offset)", error)
+            if let error = result.error, !interrupted, !TransientRetry.isCancellation(error) {
+                // Reported once per run of failures, not once per read: AVPlayer asks for a failed segment again at
+                // once, and each try read the same dead link again (41 installs, 3,928 reports of one -1004 in a week).
+                // After a few in a row the next read waits, so a link that stays dead costs seconds, not a storm.
+                let (report, wait) = readFailures.fail()
+                if report { Diagnostics.shared.failure("remux", "read offset=\(offset) run=\(readFailures.count)", error) }
+                let until = Date().addingTimeInterval(wait)
+                while Date() < until, !interrupted { Thread.sleep(forTimeInterval: 0.1) }
             }
             return result.error == nil ? 0 : -1
         }
+        if let run = readFailures.succeed() { Diagnostics.shared.record(.info, "remux", "reads again after \(run) failed") }
         let count = min(size, data.count)
         data.copyBytes(to: buffer, count: count)
         return Int32(count)
@@ -564,7 +666,7 @@ final class RemuxSession: @unchecked Sendable {
             }
             return
         }
-        // The raw event for libass, on the item's clock (which starts where the file's does).
+        // The raw event for libass, on the item's clock (which starts where the picture does).
         if let events = styled[track] {
             let ends = end > start ? end : start + 4_000_000
             events.add(text, start: start - startTime, end: ends - startTime)
@@ -594,6 +696,7 @@ final class RemuxSession: @unchecked Sendable {
                                       av1: VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1),
                                       hevcEncoder: VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC),
                                       hdr: AVPlayer.eligibleForHDRPlayback && !Remux.refusesHDR && !Remux.screenCaptured)
+        device.dolbyVision = device.hdr && !Remux.refusesDolbyVision
         device.bitmapSubtitles = tvm_bitmap_available("hdmv_pgs_subtitle") != 0
         #if !os(macOS)
         device.deinterlace = true
@@ -657,8 +760,14 @@ private let remuxCue: TVMCueFunction = { context, track, start, end, text, size 
 /// One track's segment: its bytes as they are written, and the requests that read them.
 final class RemuxSegment: @unchecked Sendable {
     enum State { case waiting, producing, done, failed }
+    /// About the most a read hands out at once. A segment of a high-bitrate video runs to tens of MB, and one grown
+    /// in a single buffer and copied whole for each read could not be allocated on a phone short of memory
+    /// (Data traps 10614fb85d7d, 0ca7453db52f, bab57b807cf7).
+    static let readSize = 1 << 20
     private let lock = NSLock()
-    private var data = Data()
+    /// The bytes in the pieces they were written in, so a segment never grows by copying into a bigger buffer.
+    private var pieces: [Data] = []
+    private var total = 0
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var _state = State.waiting
     private var _readers = 0
@@ -671,13 +780,14 @@ final class RemuxSegment: @unchecked Sendable {
     }
     var readers: Int { lock.withLock { _readers } }
     var served: Bool { lock.withLock { _served } }
-    var count: Int { lock.withLock { data.count } }
-    var bytes: Data { lock.withLock { data } }
+    var count: Int { lock.withLock { total } }
+    /// All the bytes in one buffer: for small segments only (an initialization segment, subtitles).
+    var bytes: Data { lock.withLock { joined(from: 0, most: .max) } }
 
     func join() { lock.withLock { _readers += 1 } }
     func leave() { lock.withLock { _readers -= 1 } }
 
-    func append(_ bytes: Data) { wake { data.append(bytes) } }
+    func append(_ bytes: Data) { wake { pieces.append(bytes); total += bytes.count } }
     func finish() { wake { _state = .done } }
     func fail() { wake { _state = .failed } }
     /// Wakes the readers, so one whose request was cancelled can stop.
@@ -692,13 +802,28 @@ final class RemuxSegment: @unchecked Sendable {
         for waiter in waiting { waiter.resume() }
     }
 
-    /// The bytes after `offset` once there are any; nil at the end. Throws when the segment failed.
+    /// The bytes from `offset` on, whole pieces until about `most` of them. Call with the lock held.
+    private func joined(from offset: Int, most: Int) -> Data {
+        var index = 0, start = 0
+        while index < pieces.count, start + pieces[index].count <= offset { start += pieces[index].count; index += 1 }
+        guard index < pieces.count else { return Data() }
+        let first = pieces[index]
+        if offset == start, first.count >= min(most, total - start) { return first }
+        var out = Data(capacity: min(most, total - offset) + first.count)
+        out.append(first[(first.startIndex + offset - start)...])
+        index += 1
+        while index < pieces.count, out.count < most { out.append(pieces[index]); index += 1 }
+        return out
+    }
+
+    /// The bytes after `offset` once there are any, at most about `readSize` at a time; nil at the end. Throws when
+    /// the segment failed.
     func next(after offset: Int, cancelled: @Sendable () -> Bool) async throws -> Data? {
         while true {
             if cancelled() { throw CancellationError() }
             enum Step { case bytes(Data), end, failed, wait }
             let step: Step = lock.withLock {
-                if data.count > offset { return .bytes(data.subdata(in: offset..<data.count)) }
+                if total > offset { return .bytes(joined(from: offset, most: Self.readSize)) }
                 switch _state {
                 case .done: _served = true; return .end
                 case .failed: return .failed
@@ -712,7 +837,7 @@ final class RemuxSegment: @unchecked Sendable {
             case .wait:
                 await withCheckedContinuation { continuation in
                     let ready = lock.withLock { () -> Bool in
-                        if data.count > offset || _state == .done || _state == .failed { return true }
+                        if total > offset || _state == .done || _state == .failed { return true }
                         waiters.append(continuation)
                         return false
                     }

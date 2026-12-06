@@ -46,6 +46,21 @@ private func fixture(_ name: String, _ ext: String) throws -> Data {
         #expect(throws: (any Error).self) { try WebAddress.resolve(typed: value) }
     }
 }
+@Test func serverAddressesWithPort443SpeakTLS() throws {
+    // #3618: a domain with port 443, typed with or without a scheme.
+    #expect(try WebAddress.server(typed: "media.example.com:443").absoluteString == "https://media.example.com")
+    #expect(try WebAddress.server(typed: "https://media.example.com:443/emby").absoluteString == "https://media.example.com/emby")
+    #expect(try WebAddress.server(typed: "http://media.example.com:443").absoluteString == "https://media.example.com")
+    #expect(try WebAddress.server(typed: "https://media.example.com:8920").absoluteString == "https://media.example.com:8920")
+    #expect(try WebAddress.server(typed: "http://nas:80/dav").absoluteString == "http://nas/dav")
+    #expect(try WebAddress.server(typed: "nas:8096").absoluteString == "http://nas:8096")
+    #expect(try WebAddress.server(typed: " 192.168.1.10:5244 ").absoluteString == "http://192.168.1.10:5244")
+    #expect(try WebAddress.server(typed: "dav.example.com/dav/").absoluteString == "http://dav.example.com/dav/")
+    #expect(try WebAddress.server(typed: "https://u:p@nas.example.com/x").absoluteString == "https://u:p@nas.example.com/x")
+    for value in ["", "ftp://example.com", "not a url"] {
+        #expect(throws: (any Error).self) { try WebAddress.server(typed: value) }
+    }
+}
 @Test func m3uGroupsHeadersAndCommas() throws {
     let text = """
     #EXTM3U
@@ -159,7 +174,9 @@ private func fixture(_ name: String, _ ext: String) throws -> Data {
 /// #802: where a playlist's guide comes from, and a DIYP answer for one channel's day.
 @Test func programGuideAddressesAndDIYP() throws {
     let text = "#EXTM3U x-tvg-url=\"https://epg.example/e.xml.gz, https://other.example/b.xml\"\n#EXTINF:-1 tvg-id=\"cctv1\" tvg-name=\"CCTV1\",CCTV-1\nhttps://example.com/1.m3u8\n#EXTINF:-1 tvg-name=\"湖南卫视\",湖南卫视 HD\nhttps://example.com/2.m3u8\n"
-    #expect(Playlist.guideAddress(in: text) == "https://epg.example/e.xml.gz")
+    #expect(Playlist.guideAddress(in: text) == "https://epg.example/e.xml.gz, https://other.example/b.xml")
+    #expect(GuideAddress.list(try #require(Playlist.guideAddress(in: text)))
+            == [.xmltv(URL(string: "https://epg.example/e.xml.gz")!), .xmltv(URL(string: "https://other.example/b.xml")!)])
     #expect(Playlist.guideAddress(in: "频道,#genre#\nCCTV1,https://example.com/1") == nil)
     let channels = try Playlist.parse(text, origin: URL(string: "https://example.com/list.m3u")!)
     #expect(channels.map(\.guideID) == ["cctv1", "湖南卫视"])
@@ -193,6 +210,16 @@ private func fixture(_ name: String, _ ext: String) throws -> Data {
     let stranger = Channel(name: "四", group: "G", url: URL(string: "https://example.com/4")!)
     #expect(lineup.position(of: stranger) == nil && lineup.neighbor(of: stranger, back: false) == nil)
     #expect(LiveLineup(title: "One", channels: [channels[0]]).neighbor(of: channels[0], back: false) == nil)
+}
+
+/// #1172: a channel found by search switches through the playlist it came from.
+@Test func liveLineupFindsThePlaylistHoldingAChannel() {
+    let make = { (name: String, n: Int) in Channel(name: name, group: "G", url: URL(string: "https://example.com/\(n)")!) }
+    let first = [make("一", 1), make("二", 2)], second = [make("三", 3), make("四", 4), make("五", 5)]
+    let lists = [(title: "A", channels: first), (title: "B", channels: second)]
+    let lineup = LiveLineup.first(holding: second[1], in: lists)
+    #expect(lineup?.title == "B" && lineup?.channels.count == 3 && lineup?.position(of: second[1]) == 1)
+    #expect(LiveLineup.first(holding: make("六", 6), in: lists) == nil)
 }
 
 /// A favorite saved before channels had lines still opens, and one with lines keeps them.

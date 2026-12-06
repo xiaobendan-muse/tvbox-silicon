@@ -1,5 +1,8 @@
 import Foundation
 import AVFoundation
+import CoreML
+import ImageIO
+import UniformTypeIdentifiers
 import TVCore
 
 @main struct Probe {
@@ -166,6 +169,25 @@ import TVCore
             } catch { step("page FAILED: \(error.localizedDescription)") }
         }
     }
+    static func upscale(output: String, input: String, models: [String]) async throws {
+        var files: [URL] = []
+        for path in models {
+            let url = URL(fileURLWithPath: path)
+            files.append(url.pathExtension == "mlpackage" ? try await MLModel.compileModel(at: url) : url)
+        }
+        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: input) as CFURL, nil),
+              let picture = CGImageSourceCreateImageAtIndex(source, 0, nil) else { throw TVError.invalidURL }
+        let engine = try AIUpscaleEngine()
+        var result = try engine.upscale(picture, models: files)
+        let started = Date()
+        result = try engine.upscale(picture, models: files)
+        print("upscaled \(picture.width)x\(picture.height) -> \(result.width)x\(result.height) in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
+        guard let destination = CGImageDestinationCreateWithURL(URL(fileURLWithPath: output) as CFURL, UTType.png.identifier as CFString, 1, nil)
+        else { throw TVError.invalidURL }
+        CGImageDestinationAddImage(destination, result, nil)
+        CGImageDestinationFinalize(destination)
+    }
+
     static func main() async throws {
         let args = CommandLine.arguments
         // Yingxia's own sources and live platforms come from its subscription.
@@ -175,6 +197,13 @@ import TVCore
         guard args.count >= 2 else {
             print("Usage: TVBoxProbe <jar path> [class descriptor] [static int method]")
             print("       TVBoxProbe --subscription-check <URL> [...]")
+            return
+        }
+        if args[1] == "--upscale", args.count >= 5 {
+            // --upscale <out.png> <picture> <model>...: a picture through Anime4K (.a4k) or Waifu2x (.mlpackage or
+            // .mlmodelc) models as the app runs them, timed (the second run, after the models load).
+            setvbuf(stdout, nil, _IONBF, 0)
+            try await upscale(output: args[2], input: args[3], models: Array(args[4...]))
             return
         }
         if args[1] == "--manga", args.count >= 3 {
@@ -196,6 +225,12 @@ import TVCore
             novelProfiles()
             let sources = try await novelList(args[2])
             for line in try await NovelRuntime.benchmark(sources, sessions: args.count > 3 ? Int(args[3]) ?? 16 : 16) { print(line) }
+            return
+        }
+        if args[1] == "--novel-audio", args.count >= 3 {
+            // --novel-audio <list> [keyword]: each audio (听书) source searched, its first chapter's sound found and fetched.
+            setvbuf(stdout, nil, _IONBF, 0)
+            try await novelAudioCheck(args[2], keyword: args.count > 3 ? args[3] : "凡人修仙传")
             return
         }
         if args[1] == "--novel-read", args.count >= 5 {
@@ -312,6 +347,48 @@ import TVCore
             for event in item.errorLog()?.events ?? [] { print("errorlog \(event.errorStatusCode) \(event.errorComment ?? "-")") }
             // As the player does before it opens the room again: the next run reads this server through the loader.
             if (item.error as NSError?)?.code == -12312 { LiveRepair.noteContradiction(live.channel.url); print("noted contradiction") }
+            return
+        }
+        if args[1] == "--hls-play" || args[1] == "--hls-proxy", args.count > 2, let address = URL(string: args[2]) {
+            // --hls-play <url> [seconds]: plays an HLS stream as the player does on iPhone and Apple TV: directly, then once
+            // more through the local proxy after a failure it gets past. --hls-proxy goes through the proxy at once (Mac).
+            setvbuf(stdout, nil, _IONBF, 0)
+            let seconds = args.count > 3 ? Double(args[3]) ?? 30 : 30
+            func play(_ url: URL) async -> Error? {
+                let item = AVPlayerItem(url: url)
+                item.add(AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]))
+                let player = AVPlayer(playerItem: item); player.isMuted = true; player.play()
+                let started = Date()
+                while Date().timeIntervalSince(started) < seconds, item.status != .failed, player.currentTime().seconds < 6 {
+                    try? await Task.sleep(for: .milliseconds(250))
+                }
+                print("after=\(Int(Date().timeIntervalSince(started)))s status=\(item.status.rawValue) time=\(String(format: "%.1f", player.currentTime().seconds)) size=\(Int(item.presentationSize.width))x\(Int(item.presentationSize.height)) error=\(item.error.map(Diagnostics.describe) ?? "-")")
+                for event in item.errorLog()?.events ?? [] { print("  log \(event.errorStatusCode) \(event.errorComment ?? "-")") }
+                let played = player.currentTime().seconds > 1
+                player.pause(); player.replaceCurrentItem(with: nil)
+                return item.status == .failed ? item.error : played ? nil : URLError(.timedOut)
+            }
+            if args[1] == "--hls-play" {
+                print("direct \(address.absoluteString)")
+                guard let failure = await play(address) else { print("RESULT played direct"); return }
+                guard HLSProxy.recovers(failure) else { print("RESULT failed direct; not a failure the proxy gets past"); return }
+            }
+            let proxy = HLSProxy(headers: [:])
+            let started = Date()
+            let local: URL
+            do { local = try await proxy.start(url: address, patience: args[1] == "--hls-play" ? .retry : .opening) }
+            catch {
+                let snapshot = proxy.stats.snapshot
+                print("RESULT proxy gave up after=\(Int(Date().timeIntervalSince(started)))s \(error.localizedDescription) status=\(snapshot.status.map(String.init) ?? "-") code=\(snapshot.code.map(String.init) ?? "-")")
+                return
+            }
+            print("proxy \(local.absoluteString) after=\(Int(Date().timeIntervalSince(started)))s")
+            let failure = await play(local)
+            print("repairs \(await proxy.repairs)")
+            let snapshot = proxy.stats.snapshot
+            if let code = snapshot.code ?? snapshot.status { print("upstream status=\(snapshot.status.map(String.init) ?? "-") code=\(snapshot.code.map(String.init) ?? "-") \(snapshot.failure ?? "-") (\(code))") }
+            print(failure == nil ? "RESULT played through proxy" : "RESULT failed through proxy")
+            await proxy.stop()
             return
         }
         if args[1] == "--plugin-call", args.count > 3 {
@@ -991,7 +1068,8 @@ import TVCore
             return
         }
         if args[1] == "--live-check" {
-            let origin = URL(string: "https://raw.githubusercontent.com/qist/tvbox/master/fty.json")!
+            // `--live-check [<subscription>]`: every live playlist of that subscription.
+            let origin = try args.count > 2 ? WebAddress.resolve(args[2]) : URL(string: "https://raw.githubusercontent.com/qist/tvbox/master/fty.json")!
             let config = try await HTTPClient().subscription(origin)
             print("Subscription: \(config.sites.count) sites, \(config.lives.count) live lists")
             await withTaskGroup(of: String.self) { group in
@@ -1144,6 +1222,58 @@ extension Probe {
         let reachable = stages.filter { !$0.key.contains("/") }.values.reduce(0, +)
         print(String(format: "ok %d of %d (%.0f%%); of the %d whose site answers from here: %.0f%%", stages["ok"] ?? 0, sources.count, Double(stages["ok"] ?? 0) * 100 / Double(max(sources.count, 1)),
                      reachable, Double(stages["ok"] ?? 0) * 100 / Double(max(reachable, 1))))
+    }
+
+    static func novelAudioCheck(_ list: String, keyword: String) async throws {
+        novelProfiles()
+        let sources = try await novelList(list).filter(\.isAudio)
+        print("\(sources.count) audio sources; checking with \(keyword)")
+        var stages: [String: Int] = [:]
+        await withTaskGroup(of: (NovelSource, String, String).self) { group in
+            for source in sources {
+                group.addTask {
+                    let result = await novelAudioRun(source, keyword: keyword)
+                    await NovelRuntime.shared.reset(source.key)
+                    let site = await novelReach(source)
+                    return (source, result.stage == "ok" || site == "up" ? result.stage : result.stage + "/" + site, result.line)
+                }
+            }
+            for await (source, stage, line) in group {
+                stages[stage, default: 0] += 1
+                print("\(stage.padding(toLength: 18, withPad: " ", startingAt: 0)) \(source.name) <\(source.key.prefix(50))> \(line)")
+            }
+        }
+        print("summary:", stages.sorted { $0.value > $1.value }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))
+    }
+
+    static func novelAudioRun(_ source: NovelSource, keyword: String) async -> (stage: String, line: String) {
+        let runtime = NovelRuntime.shared
+        func short(_ error: Error) -> String { error.localizedDescription.replacingOccurrences(of: "\n", with: " ").prefix(140).description }
+        guard source.searchable else { return ("no-search", "") }
+        var books: [NovelBook] = []
+        do { books = try await runtime.search(source, keyword: keyword, page: 1) } catch { return ("search-error", short(error)) }
+        let object = (try? JSONSerialization.jsonObject(with: Data(source.json.utf8))) as? [String: Any]
+        let rules = (object?["ruleSearch"] as? [String: Any]) ?? ((object?["ruleSearch"] as? String).flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) } as? [String: Any])
+        if books.isEmpty, let check = (rules?["checkKeyWord"] as? String)?.trimmingCharacters(in: .whitespaces), !check.isEmpty, check != keyword {
+            do { books = try await runtime.search(source, keyword: check, page: 1) } catch { return ("search-error", short(error)) }
+        }
+        guard let picked = books.first else { return ("search-empty", "") }
+        var book = picked
+        do { book = try await runtime.details(source, book: picked) } catch { return ("info-error", short(error)) }
+        let chapters: [NovelChapter]
+        do { chapters = try await runtime.chapters(source, book: book) } catch { return ("toc-error", short(error)) }
+        guard let first = chapters.first(where: { !$0.isVolume }) else { return ("toc-empty", "") }
+        let sound: NovelAudio
+        do { sound = try await NovelListening.playable(runtime.audio(source, book: book, chapter: first)) } catch { return ("audio-error", "\(book.name) \(chapters.count)ch: \(short(error))") }
+        guard let url = URL(string: sound.url) else { return ("audio-badurl", sound.url) }
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        for (name, value) in sound.headers { request.setValue(value, forHTTPHeaderField: name) }
+        request.setValue("bytes=0-4095", forHTTPHeaderField: "Range")
+        guard let (data, response) = try? await URLSession.shared.data(for: request), let http = response as? HTTPURLResponse else { return ("fetch-failed", sound.url) }
+        let type = http.value(forHTTPHeaderField: "Content-Type") ?? "?"
+        let head = data.prefix(4).map { String(format: "%02x", $0) }.joined()
+        let audio = type.hasPrefix("audio") || type.contains("mpegurl") || type.contains("octet") || ["494433", "fff"].contains { head.hasPrefix($0) } || head.hasPrefix("0000")
+        return (http.statusCode < 400 && audio ? "ok" : "not-audio", "\(book.name) \(chapters.count)ch \(http.statusCode) \(type) \(head) \(sound.url.prefix(90))")
     }
 
     /// --novel-read <list> <source key or name> <keyword>: one source, verbosely.

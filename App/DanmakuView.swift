@@ -1,25 +1,253 @@
 import SwiftUI
 import AVFoundation
+import Combine
 import CoreText
 import TVCore
 
-/// Bullet comments over the video. Positions come from the player's clock on every frame, so the
-/// comments pause, seek and change speed with the video; each comment's text is drawn once.
+/// Bullet comments over the video. They follow the player's clock, so the comments pause, seek and change speed with
+/// the video; each comment's text is drawn once. Apple TV and iPhone move them as layers (`DanmakuLayers`), the Mac
+/// draws them on a canvas every frame.
 struct DanmakuOverlay: View {
     let player: AVPlayer
     let comments: [Danmaku]
     var opacity = 0.9
     var revision = ""
     @State private var jumps = 0
+    /// The clock runs: paused or waiting for the download, the comments stand still and nothing needs drawing again.
+    @State private var running = true
 
     var body: some View {
-        DanmakuCanvas(comments: comments, revision: revision, opacity: opacity, jumps: jumps) { player.currentTime().seconds }
+        drawing
             .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.timeJumpedNotification)) { notification in
                 guard let item = notification.object as? AVPlayerItem, item === player.currentItem else { return }
                 jumps += 1
             }
+            .onReceive(player.publisher(for: \.timeControlStatus).receive(on: RunLoop.main)) { status in
+                let next = status == .playing
+                if next != running { running = next }
+            }
+    }
+
+    @ViewBuilder private var drawing: some View {
+        #if os(tvOS) || os(iOS)
+        if !Self.drawsCanvas {
+            DanmakuLayers(player: player, comments: comments, opacity: opacity, revision: revision, jumps: jumps, running: running)
+                .allowsHitTesting(false).accessibilityHidden(true)
+        } else {
+            canvas
+        }
+        #else
+        canvas
+        #endif
+    }
+
+    private var canvas: some View {
+        DanmakuCanvas(comments: comments, revision: revision, opacity: opacity, jumps: jumps, running: running,
+                      clockAt: { [player] host in Self.time(of: player, at: host) }) { player.currentTime().seconds }
+    }
+
+    /// `-qaDanmakuCanvas 1` (debug builds) draws the player's comments the old way, one picture a frame, to compare (#3612).
+    private static var drawsCanvas: Bool {
+        #if DEBUG
+        UserDefaults.standard.bool(forKey: "qaDanmakuCanvas")
+        #else
+        false
+        #endif
+    }
+
+    /// The video's time at `host` (`CACurrentMediaTime`), from the item's own timebase, so it follows rate and pauses.
+    static func time(of player: AVPlayer, at host: CFTimeInterval) -> Double {
+        guard let timebase = player.currentItem?.timebase else { return player.currentTime().seconds }
+        let time = CMSyncConvertTime(CMTime(seconds: host, preferredTimescale: 1_000_000_000), from: CMClockGetHostTimeClock(), to: timebase)
+        return time.isNumeric ? time.seconds : player.currentTime().seconds
     }
 }
+
+#if os(tvOS) || os(iOS)
+/// Ticks the danmaku canvas at 60 Hz or more (#2785, #3431). A TimelineView follows the display's refresh rate, so after
+/// frame-rate matching drops the display to the video's rate the comments drew at 25 Hz while the controls were hidden
+/// (and back at 60 Hz once they showed). Asking for 60+ Hz keeps the canvas smooth while the video plays at its own
+/// rate; the link only runs while the clock moves, so a paused video still draws once. #3431: the driver was tvOS-only,
+/// so on a ProMotion iPhone the same 25 fps drop happened — the issue title says "tvos" but the device field is
+/// iPhone18,1 / iOS 26.7.1, and the release-notes screenshot quotes the tvOS-only fix. Unconfirmed without a device
+/// run — it needs the reporter's video and `-qaDisplayCriteria` logs to prove the display-rate mechanism.
+@MainActor private final class DanmakuFrameDriver: NSObject, ObservableObject {
+    @Published var tick = 0
+    /// When the frame being drawn reaches the screen (`CACurrentMediaTime`); 0 before the first tick.
+    private(set) var target: CFTimeInterval = 0
+    private var link: CADisplayLink?
+
+    func start() {
+        guard link == nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(step(_:)))
+        // 60, as on the other platforms: faster looked no different and drew twice as often.
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    func stop() { link?.invalidate(); link = nil }
+
+    // No deinit: the link holds its target until `stop()` invalidates it, which the canvas does as it goes away.
+    @objc private func step(_ link: CADisplayLink) { target = link.targetTimestamp; tick += 1 }
+}
+#endif
+
+#if os(tvOS) || os(iOS)
+/// The player's comments on Apple TV and iPhone (#3612): a layer per comment holding its text, drawn once, which Core
+/// Animation moves on the video's own clock (`AVSynchronizedLayer`). The comments pause, seek and change speed with the
+/// picture, and nothing is drawn again while they move. Drawn as one full-screen picture every frame, a busy track kept
+/// the main thread drawing a 4K canvas 60 times a second, and on an Apple TV the comments moved in jerks. The engine
+/// still decides when each comment comes on and in which lane, a few dozen times a second.
+private struct DanmakuLayers: UIViewRepresentable {
+    let player: AVPlayer
+    let comments: [Danmaku]
+    let opacity: Double
+    let revision: String
+    let jumps: Int
+    let running: Bool
+    @AppStorage(DanmakuArea.key) private var area = DanmakuArea.standard
+    @AppStorage(DanmakuStyle.fontSizeKey) private var fontSize = DanmakuStyle.standardFontSize
+    @AppStorage(DanmakuStyle.speedKey) private var speed = DanmakuStyle.standardSpeed
+    @AppStorage(DanmakuStyle.scrollKey) private var scroll = true
+    @AppStorage(DanmakuStyle.topKey) private var top = true
+    @AppStorage(DanmakuStyle.bottomKey) private var bottom = true
+    @AppStorage(DanmakuFilter.colorsKey) private var colors = true
+    @AppStorage(DanmakuFilter.wordsKey) private var blockedWords = ""
+    @AppStorage(DanmakuStyle.spacingKey) private var spacing = DanmakuStyle.standardSpacing
+    @AppStorage(DanmakuDensity.key) private var density = DanmakuDensity.standard
+
+    func makeUIView(context: Context) -> DanmakuLayerView { DanmakuLayerView(player: player) }
+
+    func updateUIView(_ view: DanmakuLayerView, context: Context) {
+        let style = DanmakuLayerView.Style(area: area, textScale: DanmakuStyle.textScale(fontSize), spacing: spacing, speed: speed,
+                                           scroll: scroll, top: top, bottom: bottom)
+        let filter = DanmakuFilter(colors: colors, words: DanmakuFilter.words(blockedWords), density: density)
+        view.update(player: player, comments: comments, revision: revision, filter: filter, style: style, opacity: opacity,
+                    jumps: jumps, running: running)
+    }
+
+    static func dismantleUIView(_ view: DanmakuLayerView, coordinator: ()) { view.stop() }
+}
+
+/// `DanmakuLayers`' view: the engine's comments as layers on a stage that keeps the player item's time.
+final class DanmakuLayerView: UIView {
+    struct Style: Equatable {
+        var area: DanmakuArea, textScale: Double, spacing: Double, speed: Double, scroll: Bool, top: Bool, bottom: Bool
+    }
+    private struct Load: Equatable { let revision: String, count: Int, filter: DanmakuFilter }
+    private var player: AVPlayer
+    private let engine = DanmakuEngine()
+    /// Its sublayers' animations run on the player item's timeline: they stop, jump and speed up with the video.
+    private let stage = AVSynchronizedLayer()
+    private var shown: [Int: CALayer] = [:]
+    private var link: CADisplayLink?
+    private var style: Style?
+    private var loaded: Load?
+    private var jumps = 0
+    private var running = false
+
+    init(player: AVPlayer) {
+        self.player = player
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        stage.masksToBounds = true
+        layer.addSublayer(stage)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func update(player: AVPlayer, comments: [Danmaku], revision: String, filter: DanmakuFilter, style: Style, opacity: Double,
+                jumps: Int, running: Bool) {
+        self.player = player
+        let load = Load(revision: revision, count: comments.count, filter: filter)
+        if load != loaded {
+            loaded = load
+            // Filtering keeps the order and drops comments in place, so a live track still only grows at the end.
+            engine.load(filter.apply(comments), revision: "\(revision)|\(filter.colors)|\(filter.density.rawValue)|\(DanmakuFilter.stored(filter.words))")
+        }
+        if jumps != self.jumps { self.jumps = jumps; engine.jumped(to: player.currentTime().seconds) }
+        self.style = style
+        stage.opacity = Float(opacity)
+        self.running = running
+        if running && window != nil { start() } else { stopLink() }
+        place(at: CACurrentMediaTime())
+    }
+
+    func stop() { stopLink() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard stage.frame != bounds else { return }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        stage.frame = bounds
+        CATransaction.commit()
+        place(at: CACurrentMediaTime())
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if running && window != nil { start() } else { stopLink() }
+    }
+
+    private func start() {
+        guard link == nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(step(_:)))
+        // Only to bring comments on and take them off; Core Animation moves them at the screen's own rate.
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    private func stopLink() { link?.invalidate(); link = nil }
+
+    @objc private func step(_ link: CADisplayLink) { place(at: link.targetTimestamp) }
+
+    /// Brings on the comments due by the video's time at `host` (`CACurrentMediaTime`) and takes off the ones gone.
+    private func place(at host: CFTimeInterval) {
+        if stage.playerItem !== player.currentItem { stage.playerItem = player.currentItem }
+        guard let style, bounds.width > 0, bounds.height > 0 else { return }
+        let time = DanmakuOverlay.time(of: player, at: host)
+        guard time.isFinite else { return }
+        let scale = traitCollection.displayScale
+        let sprites = engine.frame(time: time, size: bounds.size, scale: scale, area: style.area, textScale: style.textScale,
+                                   spacing: style.spacing, speed: style.speed, scroll: style.scroll, top: style.top, bottom: style.bottom)
+        var current = Set<Int>()
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        for sprite in sprites {
+            current.insert(sprite.id)
+            if shown[sprite.id] == nil { shown[sprite.id] = add(sprite, at: time, scale: scale) }
+        }
+        for id in shown.keys where !current.contains(id) { shown.removeValue(forKey: id)?.removeFromSuperlayer() }
+        CATransaction.commit()
+    }
+
+    /// A comment's layer. It rests off the stage; its one animation puts it on for its own stretch of the video's time,
+    /// moving leftwards at its speed (a fixed comment stays put), so a seek away from that stretch hides it at once.
+    private func add(_ sprite: DanmakuEngine.Sprite, at time: Double, scale: CGFloat) -> CALayer {
+        let comment = CALayer()
+        comment.contents = sprite.image
+        comment.contentsScale = scale
+        comment.anchorPoint = .zero
+        comment.bounds = CGRect(origin: .zero, size: sprite.frame.size)
+        comment.position = CGPoint(x: -sprite.frame.width - 10_000, y: sprite.frame.minY)
+        let first = sprite.frame.minX + (time - sprite.start) * sprite.speed
+        let move = CABasicAnimation(keyPath: "position")
+        move.fromValue = CGPoint(x: first, y: sprite.frame.minY)
+        move.toValue = CGPoint(x: first - sprite.lifetime * sprite.speed, y: sprite.frame.minY)
+        // Item time 0 is written as `AVCoreAnimationBeginTimeAtZero`; Core Animation reads a plain 0 as "now".
+        move.beginTime = sprite.start > 0 ? sprite.start : AVCoreAnimationBeginTimeAtZero
+        move.duration = sprite.lifetime
+        move.isRemovedOnCompletion = false
+        // 60 Hz, as the canvas asked of its display link (#2785): left alone, a TV matched to a 25 fps video moves the
+        // comments at the video's rate while the controls are hidden.
+        move.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
+        comment.add(move, forKey: "move")
+        stage.addSublayer(comment)
+        return comment
+    }
+}
+#endif
 
 /// Comments drawn at the moment `clock` gives, in the look and with the filters chosen in Settings › Danmaku and the
 /// player's danmaku menus: one set for every track (matched or imported comments, Bilibili videos, live rooms). Both
@@ -28,8 +256,15 @@ struct DanmakuCanvas: View {
     let comments: [Danmaku]
     var revision = ""
     var opacity = DanmakuStyle.standardOpacity
-    /// Changes when the player jumps: its time-jump notification catches small seeks that look like ordinary frames.
+    /// Changes when the player says its time jumped: that catches small seeks that look like ordinary frames. AVPlayer
+    /// also says so when only its rate changes (play, a held speed boost and its release), which the engine tells apart.
     var jumps = 0
+    /// Whether the clock moves. While it stands still the comments are drawn once, not on every frame (#1428).
+    var running = true
+    /// The clock at a moment given as `CACurrentMediaTime` (#3405, #3206). On Apple TV and iPhone the comments are placed
+    /// for the moment the frame reaches the screen, not the moment it happens to be drawn: read when drawn, a frame drawn
+    /// late in its interval and the next one early moved a comment 12 then 5 pixels instead of 9 and 9, and the text shook.
+    var clockAt: ((CFTimeInterval) -> Double)? = nil
     let clock: () -> Double
     @AppStorage(DanmakuArea.key) private var area = DanmakuArea.standard
     @AppStorage(DanmakuStyle.fontSizeKey) private var fontSize = DanmakuStyle.standardFontSize
@@ -39,27 +274,31 @@ struct DanmakuCanvas: View {
     @AppStorage(DanmakuStyle.bottomKey) private var bottom = true
     @AppStorage(DanmakuFilter.colorsKey) private var colors = true
     @AppStorage(DanmakuFilter.wordsKey) private var blockedWords = ""
+    @AppStorage(DanmakuStyle.spacingKey) private var spacing = DanmakuStyle.standardSpacing
+    @AppStorage(DanmakuDensity.key) private var density = DanmakuDensity.standard
     @State private var engine = DanmakuEngine()
     @Environment(\.displayScale) private var scale
+    #if os(tvOS) || os(iOS)
+    /// Drives the canvas on Apple TV and iPhone (#2785, #3431), where the TimelineView below follows the display's refresh rate.
+    @StateObject private var driver = DanmakuFrameDriver()
+    #endif
 
     private struct Load: Equatable {
         let revision: String, count: Int, filter: DanmakuFilter
     }
 
-    private var filter: DanmakuFilter { DanmakuFilter(colors: colors, words: DanmakuFilter.words(blockedWords)) }
+    private var filter: DanmakuFilter { DanmakuFilter(colors: colors, words: DanmakuFilter.words(blockedWords), density: density) }
 
     var body: some View {
-        TimelineView(.animation) { timeline in
-            Canvas { context, size in
-                // Reading the timeline's date makes every tick a new drawing; the clock itself is the caller's.
-                _ = timeline.date
-                let time = clock()
-                guard time.isFinite else { return }
-                for sprite in engine.frame(time: time, size: size, scale: scale, area: area, textScale: DanmakuStyle.textScale(fontSize),
-                                           speed: speed, scroll: scroll, top: top, bottom: bottom) {
-                    context.draw(Image(decorative: sprite.image, scale: scale), in: sprite.frame)
-                }
+        Group {
+            #if os(tvOS) || os(iOS)
+            canvas(at: nil)
+            #else
+            // At most 60 times a second: on a 120 Hz screen the comments looked no different, and drew twice as often.
+            TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !running)) { timeline in
+                canvas(at: timeline.date)
             }
+            #endif
         }
         .opacity(opacity)
         // No `ignoresSafeArea` here: it would win over the caller's, and the iPhone keeps comments below the Dynamic Island.
@@ -68,9 +307,33 @@ struct DanmakuCanvas: View {
         .task(id: Load(revision: revision, count: comments.count, filter: filter)) {
             // Filtering keeps the order and drops comments in place, so a live track still only grows at the end.
             let filter = filter
-            engine.load(filter.apply(comments), revision: "\(revision)|\(filter.colors)|\(DanmakuFilter.stored(filter.words))")
+            engine.load(filter.apply(comments), revision: "\(revision)|\(filter.colors)|\(filter.density.rawValue)|\(DanmakuFilter.stored(filter.words))")
         }
-        .onChange(of: jumps) { engine.reset() }
+        .onChange(of: jumps) { engine.jumped(to: clock()) }
+        #if os(tvOS) || os(iOS)
+        .onAppear { if running { driver.start() } }
+        .onDisappear { driver.stop() }
+        .onChange(of: running) { _, newValue in newValue ? driver.start() : driver.stop() }
+        #endif
+    }
+
+    /// The comments at the moment `clock` gives. Reading the timeline's date (`tick`), or on Apple TV and iPhone the driver's
+    /// tick, makes every frame a new drawing; the clock itself is the caller's.
+    private func canvas(at tick: Date?) -> some View {
+        Canvas { context, size in
+            _ = tick
+            #if os(tvOS) || os(iOS)
+            _ = driver.tick
+            let time = if let clockAt, driver.target > 0, driver.target > CACurrentMediaTime() - 0.1 { clockAt(driver.target) } else { clock() }
+            #else
+            let time = clock()
+            #endif
+            guard time.isFinite else { return }
+            for sprite in engine.frame(time: time, size: size, scale: scale, area: area, textScale: DanmakuStyle.textScale(fontSize),
+                                       spacing: spacing, speed: speed, scroll: scroll, top: top, bottom: bottom) {
+                context.draw(Image(decorative: sprite.image, scale: scale), in: sprite.frame)
+            }
+        }
     }
 }
 
@@ -111,6 +374,18 @@ struct DanmakuStylePickers: View {
         DanmakuMotionPickers()
     }
 }
+
+/// The same pickers, fed by values frozen when the player menu opened instead of the live model: a comment
+/// arriving while the menu is open churns the model and rebuilds the menu list (#2571).
+struct DanmakuStyleSnapshotPickers: View {
+    var fontSize: Binding<Double>
+    var opacity: Binding<Double>
+
+    var body: some View {
+        DanmakuTextStylePickers(fontSize: fontSize, opacity: opacity)
+        DanmakuMotionPickers()
+    }
+}
 #endif
 
 private struct DanmakuTextStylePickers: View {
@@ -137,6 +412,8 @@ private struct DanmakuMotionPickers: View {
     @AppStorage(DanmakuStyle.topKey) private var top = true
     @AppStorage(DanmakuStyle.bottomKey) private var bottom = true
     @AppStorage(DanmakuFilter.colorsKey) private var colors = true
+    @AppStorage(DanmakuStyle.spacingKey) private var spacing = DanmakuStyle.standardSpacing
+    @AppStorage(DanmakuDensity.key) private var density = DanmakuDensity.standard
 
     var body: some View {
         Picker(selection: Binding(get: { DanmakuStyle.clampedSpeed(speed) }, set: { speed = $0 })) {
@@ -144,6 +421,16 @@ private struct DanmakuMotionPickers: View {
         } label: { Label(L10n.text("Scroll Speed"), systemImage: "speedometer") }
         .pickerStyle(.menu)
         .accessibilityIdentifier("danmaku.speed")
+        Picker(selection: Binding(get: { DanmakuStyle.lineSpacing(spacing) }, set: { spacing = $0 })) {
+            ForEach(DanmakuStyle.spacings, id: \.self) { Text(DanmakuStyle.spacingTitle($0)).tag($0) }
+        } label: { Label(L10n.text("Line Spacing"), systemImage: "arrow.up.and.down") }
+        .pickerStyle(.menu)
+        .accessibilityIdentifier("danmaku.spacing")
+        Picker(selection: $density) {
+            ForEach(DanmakuDensity.allCases, id: \.self) { Text($0.title).tag($0) }
+        } label: { Label(L10n.text("Density"), systemImage: "line.3.horizontal.decrease") }
+        .pickerStyle(.menu)
+        .accessibilityIdentifier("danmaku.density")
         Toggle(L10n.text("Scrolling Comments"), isOn: $scroll).settingsSwitch().accessibilityIdentifier("danmaku.scroll")
         Toggle(L10n.text("Top Comments"), isOn: $top).settingsSwitch().accessibilityIdentifier("danmaku.top")
         Toggle(L10n.text("Bottom Comments"), isOn: $bottom).settingsSwitch().accessibilityIdentifier("danmaku.bottom")
@@ -153,8 +440,17 @@ private struct DanmakuMotionPickers: View {
 #endif
 
 final class DanmakuEngine: @unchecked Sendable {
-    struct Sprite { let image: CGImage; let frame: CGRect }
-    private struct Active { let placement: DanmakuLayout.Placement; let image: CGImage; let size: CGSize }
+    struct Sprite {
+        let image: CGImage
+        /// Where it is at the frame's time.
+        let frame: CGRect
+        /// The same in every frame while the comment shows, so a layer can stay with it (`DanmakuLayerView`).
+        var id = 0
+        /// The player's time it came on at, and from there: points a second leftwards (0 for a fixed comment) and how
+        /// long it shows.
+        var start = 0.0, speed = 0.0, lifetime = 0.0
+    }
+    private struct Active { let id: Int; let placement: DanmakuLayout.Placement; let image: CGImage; let size: CGSize }
     private let lock = NSLock()
     private var comments: [Danmaku] = []
     private var revision = ""
@@ -162,12 +458,18 @@ final class DanmakuEngine: @unchecked Sendable {
     private var size = CGSize.zero
     private var area = DanmakuArea.standard
     private var textScale = 1.0
+    private var spacing = DanmakuStyle.standardSpacing
     private var speed = DanmakuStyle.standardSpeed
     private var scroll = true, top = true, bottom = true
     private var fontSize: CGFloat = 24
     private var next = 0
     private var active: [Active] = []
+    private var serial = 0
     private var lastTime = -1.0
+    /// When (system uptime) the clock last moved more than `step` between two frames: a seek, which the player's
+    /// time-jump notification reports a few frames later.
+    private var lastStep = -Double.infinity
+    private static let step = 0.25
     /// Rendered text, reused: busy tracks repeat the same few words, and drawing text is the costly part.
     private var images: [String: CGImage] = [:]
     /// Dense tracks (Dandanplay merges several sites, up to 30,000 comments) would otherwise measure and draw
@@ -178,7 +480,10 @@ final class DanmakuEngine: @unchecked Sendable {
         lock.withLock {
             // Live comments only grow at the end: keep the layout and what is already on screen.
             // A new track or time offset supplies a new revision even when its first comment is unchanged.
-            if revision == self.revision, !self.comments.isEmpty, comments.count > self.comments.count,
+            // A live comment that Density or a blocked word hides leaves the filtered list as it was, so the same
+            // length counts too: taken for a new track, every such comment cleared the screen, and in a busy room
+            // the comments showed for a moment at the right edge and vanished (#4237).
+            if revision == self.revision, !self.comments.isEmpty, comments.count >= self.comments.count,
                comments.first == self.comments.first, comments[self.comments.count - 1] == self.comments.last {
                 self.comments = comments; return
             }
@@ -186,22 +491,30 @@ final class DanmakuEngine: @unchecked Sendable {
         }
     }
 
-    /// The player's time-jump notification catches small seeks that look like ordinary frame advances.
-    func reset() { lock.withLock { layout = nil } }
+    /// The player's time-jump notification catches small seeks that look like ordinary frame advances. AVPlayer posts it
+    /// for every rate change too, with no jump at all: playing after a pause, and the start and end of a held speed
+    /// boost. Those keep the comments on screen (#1056); only a clock that moved now, or a moment ago, clears them.
+    func jumped(to time: Double) {
+        lock.withLock {
+            let moved = !time.isFinite || abs(time - lastTime) > Self.step || ProcessInfo.processInfo.systemUptime - lastStep < 0.5
+            if moved { layout = nil }
+        }
+    }
 
     func frame(time: Double, size: CGSize, scale: CGFloat, area: DanmakuArea = .standard, textScale: Double = 1,
+               spacing: Double = DanmakuStyle.standardSpacing,
                speed: Double = DanmakuStyle.standardSpeed, scroll: Bool = true, top: Bool = true, bottom: Bool = true) -> [Sprite] {
         lock.withLock {
             guard time.isFinite, !comments.isEmpty, size.width > 0, size.height > 0 else { return [] }
-            let speed = DanmakuStyle.clampedSpeed(speed)
+            let speed = DanmakuStyle.clampedSpeed(speed), spacing = DanmakuStyle.lineSpacing(spacing)
             // Changes restart at the player's current time; past comments never replay with a new style.
             // Moving back more than a moment, or a large forward jump between frames, also clears the old placements; the
             // player's clock can step back a few milliseconds after a stall or a rate change, and seeks reset it anyway.
-            let restarted = layout == nil || size != self.size || area != self.area || textScale != self.textScale
+            let restarted = layout == nil || size != self.size || area != self.area || textScale != self.textScale || spacing != self.spacing
                 || speed != self.speed || scroll != self.scroll || top != self.top || bottom != self.bottom
                 || time < lastTime - 0.3 || time > lastTime + 2
             if restarted {
-                restart(at: time, size: size, area: area, textScale: textScale, speed: speed, scroll: scroll, top: top, bottom: bottom)
+                restart(at: time, size: size, area: area, textScale: textScale, spacing: spacing, speed: speed, scroll: scroll, top: top, bottom: bottom)
             }
             // Repeated paused frames draw the same placements without draining a dense track's queue.
             let advances = restarted || time > lastTime
@@ -209,6 +522,7 @@ final class DanmakuEngine: @unchecked Sendable {
                 // Discard the rest of a burst while paused, so resuming cannot replay that backlog.
                 next = comments.partitioningIndex { $0.time > time }
             }
+            if abs(time - lastTime) > Self.step { lastStep = ProcessInfo.processInfo.systemUptime }
             lastTime = time
             var budget = Self.perFrame
             while advances, next < comments.count, comments[next].time <= time {
@@ -230,7 +544,8 @@ final class DanmakuEngine: @unchecked Sendable {
                 guard let placement = layout.place(comment, width: width, at: time),
                       let image = image(comment, size: font, scale: scale) else { self.layout = layout; continue }
                 self.layout = layout
-                active.append(Active(placement: placement, image: image, size: CGSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)))
+                serial += 1
+                active.append(Active(id: serial, placement: placement, image: image, size: CGSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)))
             }
             guard let layout else { return [] }
             active.removeAll { time - $0.placement.start > layout.duration($0.placement) }
@@ -248,7 +563,8 @@ final class DanmakuEngine: @unchecked Sendable {
                     x = (layout.width - item.size.width) / 2; y = bottom - Double(placement.lane + 1) * lane
                 case .top, .bottom: x = (layout.width - item.size.width) / 2; y = top + Double(placement.lane) * lane
                 }
-                return Sprite(image: item.image, frame: CGRect(x: x, y: y + (lane - item.size.height) / 2, width: item.size.width, height: item.size.height))
+                return Sprite(image: item.image, frame: CGRect(x: x, y: y + (lane - item.size.height) / 2, width: item.size.width, height: item.size.height),
+                              id: item.id, start: placement.start, speed: placement.speed, lifetime: layout.duration(placement))
             }
         }
     }
@@ -262,8 +578,8 @@ final class DanmakuEngine: @unchecked Sendable {
 
     /// The part of a picture `size` big that comments use in `area`: from just under the top edge down through its
     /// rows. Settings › Danmaku outlines it on the preview.
-    static func areaFrame(in size: CGSize, area: DanmakuArea, textScale: Double) -> CGRect {
-        let lane = fontSize(in: size, textScale: textScale) * 1.35, top = size.height * 0.04, height = size.height * 0.96
+    static func areaFrame(in size: CGSize, area: DanmakuArea, textScale: Double, spacing: Double = DanmakuStyle.standardSpacing) -> CGRect {
+        let lane = fontSize(in: size, textScale: textScale) * DanmakuStyle.lineSpacing(spacing), top = size.height * 0.04, height = size.height * 0.96
         let rows = area.lines ?? max(1, Int(height * area.share / lane))
         return CGRect(x: 0, y: top, width: size.width, height: min(height, CGFloat(rows) * lane))
     }
@@ -277,12 +593,12 @@ final class DanmakuEngine: @unchecked Sendable {
         return image
     }
 
-    private func restart(at time: Double, size: CGSize, area: DanmakuArea, textScale: Double,
+    private func restart(at time: Double, size: CGSize, area: DanmakuArea, textScale: Double, spacing: Double,
                          speed: Double, scroll: Bool, top: Bool, bottom: Bool) {
-        self.size = size; self.area = area; self.textScale = textScale
+        self.size = size; self.area = area; self.textScale = textScale; self.spacing = spacing
         self.speed = speed; self.scroll = scroll; self.top = top; self.bottom = bottom
         fontSize = Self.fontSize(in: size, textScale: textScale)
-        layout = DanmakuLayout(width: size.width, height: size.height * 0.96, laneHeight: fontSize * 1.35, scrollArea: area.share,
+        layout = DanmakuLayout(width: size.width, height: size.height * 0.96, laneHeight: fontSize * spacing, scrollArea: area.share,
                                lines: area.lines, scrollDuration: 9 * DanmakuStyle.scrollDurationMultiplier(speed))
         active = []
         var low = 0, high = comments.count
@@ -435,7 +751,7 @@ struct DanmakuListView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header.padding(.horizontal, 20).padding(.top, 22)
-            DanmakuDensity(bins: density, progress: duration > 0 ? now / duration : 0) { fraction in
+            DanmakuDensityStrip(bins: density, progress: duration > 0 ? now / duration : 0) { fraction in
                 following = true
                 jump(to: fraction * duration, dismiss: false)
             }
@@ -623,7 +939,7 @@ struct DanmakuListView: View {
 
 #if !os(tvOS)
 /// Where the comments gather across the episode, with the playhead; tap or drag to jump there.
-private struct DanmakuDensity: View {
+private struct DanmakuDensityStrip: View {
     let bins: [Double]
     let progress: Double
     let seek: (Double) -> Void

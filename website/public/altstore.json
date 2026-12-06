@@ -19,61 +19,64 @@
       "category": "entertainment",
       "versions": [
         {
-          "version": "1.8.21",
-          "buildVersion": "59",
-          "date": "2026-11-15",
-          "localizedDescription": "• 直播：在播放器里换台，看正在播出的节目\n• 更多直播频道能播放，画面更清晰\n• 全新图标，另有十款可选\n• 更整洁的来源页面\n• 弹幕匹配更准确\n• 其他修复\n\n• Live TV: channels in the player, and what's on\n• More live channels play, and look sharp\n• A new icon, and ten more to choose from\n• A tidier Sources page\n• Danmaku finds more shows\n• Other fixes",
-          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.21/Yingxia-1.8.21-ios.ipa",
-          "size": 156030437,
-          "sha256": "5cceabb0e5a9a04e1b4bcd9b5872ca008353dc1ff0fac65d08d265cfb4e1a080",
+          "version": "1.8.42",
+          "buildVersion": "81",
+          "date": "2026-12-06",
+          "localizedDescription": "• 全新“正在播放”样式\n• 经典播放控件\n• 在线逐字歌词\n• 过期链接自动续上\n• Pro 会员专属\n• 更多改进\n\n• New Now Playing Styles\n• Classic Player Controls\n• Online Word-by-Word Lyrics\n• Expired Links Renew Automatically\n• For Pro Members\n• More Improvements",
+          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.42/Yingxia-1.8.42-ios.ipa",
+          "size": 212620433,
+          "sha256": "65c8e501f168af42a7b2175bb4a78925d45427a1e5d0e2f6d87baac02d711825",
           "minOSVersion": "17.0"
         },
         {
-          "version": "1.8.20",
-          "buildVersion": "58",
-          "date": "2026-11-14",
-          "localizedDescription": "• 阅读网络小说\n• 弹幕随心设置\n• Emby 和 Jellyfin 的 .strm 剧集可以播放\n• 时间和电量随控件显示\n• 其他修复\n\n• Read web novels\n• Danmaku, your way\n• Emby and Jellyfin .strm series play\n• Clock and battery with the controls\n• Other fixes",
-          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.20/Yingxia-1.8.20-ios.ipa",
-          "size": 129641477,
-          "sha256": "40dd7de6345ddcdcf60b1afd2cd69031400b3cda9a71a33a1781eadc46218cd8",
+          "version": "1.8.41",
+          "buildVersion": "80",
+          "date": "2026-12-05",
+          "localizedDescription": "• 全新“现在观看”\n• 双指缩放画面\n• 进度预览与片头片尾标记\n• 播放器内的节目单\n• 始终显示时间和电量\n• 继续观看已缓存的剧集\n• 评分更全，图片更快\n• 受 Cloudflare 保护的 Python 源\n• 逐字歌词\n• 更多改进\n\n• New Watch Now Look\n• Pinch to Zoom\n• Scrub Preview and Intro Marks\n• Program Guide in the Player\n• Always Show Time and Battery\n• Continue Cached Shows\n• More Ratings, Faster Pictures\n• Python Sources Behind Cloudflare\n• Word-by-Word Lyrics\n• More Improvements",
+          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.41/Yingxia-1.8.41-ios.ipa",
+          "size": 200604450,
+          "sha256": "abe70e3181b379fb0ae2aee36c5e5d5f7b6248b2d9badc8a203a6a0bef0144ee",
           "minOSVersion": "17.0"
         },
         {
-          "version": "1.8.19",
-          "buildVersion": "57",
-          "date": "2026-11-13",
-          "localizedDescription": "• 推荐源由你选择\n• 搜索进度列表恢复显示\n• 长文件名选集更清楚\n• 连续播放更稳定\n• 其他修复\n\n• Recommended sources are your choice\n• Search progress is visible again\n• Tell video files apart\n• Smoother playback between episodes\n• Other fixes",
-          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.19/Yingxia-1.8.19-ios.ipa",
-          "size": 128610491,
-          "sha256": "039d51da984ec9e5c68ec68f6aa6516d827b82e61be1ccb74cda3a31ee38c486",
+          "version": "1.8.40",
+          "buildVersion": "79",
+          "date": "2026-12-04",
+          "localizedDescription": "• Anime4K 与 Waifu2x 超分\n• 小组件和 Apple TV 顶部推荐\n• 漫画：离线阅读与更多\n• 本机翻译字幕\n• Plex 登录与进度同步\n• 从其他设备添加\n• 按你的方式安排“现在观看”\n• 检测并整理点播源\n• 更多改进\n\n• Anime4K and Waifu2x Upscaling\n• Widgets and Top Shelf\n• Comics: Offline Reading and More\n• Translate Subtitles on Your Device\n• Plex Sign-In and Synced Progress\n• Add from Another Device\n• Watch Now Your Way\n• Check and Tidy Your Sources\n• More Improvements",
+          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.40/Yingxia-1.8.40-ios.ipa",
+          "size": 199924893,
+          "sha256": "c0df3e068826bf00daef74834a0ae91c11edc12dde644a4e7bfbfa7b9552ff27",
           "minOSVersion": "17.0"
         },
         {
-          "version": "1.8.18",
-          "buildVersion": "56",
-          "date": "2026-11-12",
-          "localizedDescription": "• 搜索只显示匹配的结果\n• 离线缓存可以连续播放\n• 在视频页任意位置右滑返回\n• 来电或闹钟结束后音乐继续播放\n• 其他修复\n\n• Search shows what you searched for\n• Offline Cache plays on\n• Swipe back from anywhere on a video page\n• Music plays again after a call or an alarm\n• Other fixes",
-          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.18/Yingxia-1.8.18-ios.ipa",
-          "size": 128572297,
-          "sha256": "2e0212b30f82934b460439101284338f8062e3822e4e3a5892eebfe10974aee0",
+          "version": "1.8.39",
+          "buildVersion": "78",
+          "date": "2026-12-03",
+          "localizedDescription": "• 支持韩语\n• 边看边翻译字幕\n• 不再每次询问画质\n• 下一集秒开\n• 按你的习惯设置播放器\n• 杜比视界、HDR 与媒体标签\n• SMB、Plex 与本地文件\n• 新集提醒\n• 更多改进\n\n• Now in Korean\n• Translate Subtitles While You Watch\n• Quality Without the Question\n• Next Episode Starts at Once\n• Your Player, Your Way\n• Dolby Vision, HDR and Media Badges\n• SMB, Plex and Local Files\n• New Episode Alerts\n• More Improvements",
+          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.39/Yingxia-1.8.39-ios.ipa",
+          "size": 196883502,
+          "sha256": "47e58c9b7940303836a86a9f8b7b164d14e1e612a29c3f199783efb3066d30a8",
           "minOSVersion": "17.0"
         },
         {
-          "version": "1.8.17",
-          "buildVersion": "55",
-          "date": "2026-11-11",
-          "localizedDescription": "• 用插件添加直播平台\n• 登录红果短剧\n• 空白页和出错页焕然一新\n• 所选字幕延续到下一集\n• 其他修复\n\n• Add live platforms as plugins\n• Sign in to Hongguo\n• A cleaner look for empty and error pages\n• Your subtitle choice carries to the next episode\n• Other fixes",
-          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.17/Yingxia-1.8.17-ios.ipa",
-          "size": 128559563,
-          "sha256": "933a65a3dfe7d39b8297b8220a45ab08f62799f09f8d797ad90b85b57c4f3b38",
+          "version": "1.8.38",
+          "buildVersion": "77",
+          "date": "2026-12-02",
+          "localizedDescription": "• 全新的点播源\n• 会动的图标\n• 全新设计的设置\n\n• A New Sources Tab\n• Animated Icons\n• Redesigned Settings",
+          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.38/Yingxia-1.8.38-ios.ipa",
+          "size": 195744137,
+          "sha256": "3293cace83b5ef3907f11ed3c6e1c46de773164f61041f41bc146b120fbbfe64",
           "minOSVersion": "17.0"
         }
       ],
       "appPermissions": {
         "entitlements": [],
         "privacy": {
-          "NSLocalNetworkUsageDescription": "Connect to the local media and subscription services you configure, and find Yingxia on your other devices.",
-          "NSPhotoLibraryAddUsageDescription": "Saves a sign-in code to Photos, so the app on this phone can scan it."
+          "NSFaceIDUsageDescription": "Unlocks Yingxia and its locked profiles.",
+          "NSLocalNetworkUsageDescription": "Connect to the local media and subscription services you configure, find Yingxia on your other devices, and receive links you send from a phone.",
+          "NSMicrophoneUsageDescription": "Lets you speak to the assistant instead of typing.",
+          "NSPhotoLibraryAddUsageDescription": "Adds frames you save from videos, and sign-in codes, to Photos.",
+          "NSSpeechRecognitionUsageDescription": "Turns what you say to the assistant into text."
         }
       }
     }

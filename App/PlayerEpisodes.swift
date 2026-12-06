@@ -25,7 +25,20 @@ extension View {
     /// The episodes sheet, on a view that stays while the player's controls come and go: on the button itself, the
     /// sheet closed whenever its row did.
     func playerEpisodesSheet(isPresented: Binding<Bool>, channel: Channel) -> some View {
-        sheet(isPresented: isPresented) { PlayerEpisodesSheet(channel: channel).playerSheet() }
+        modifier(PlayerSheetPresentation(isPresented: isPresented) { PlayerEpisodesSheet(channel: channel).playerSheet() })
+    }
+}
+
+/// A sheet over the player with the store handed in: the iPad app on a Mac presents a sheet from inside the player's
+/// full-screen cover without the presenter's environment objects, and 选集 stopped the app there ("No Observable
+/// object of type Store found", #1163).
+struct PlayerSheetPresentation<Sheet: View>: ViewModifier {
+    @Binding var isPresented: Bool
+    @ViewBuilder let sheet: () -> Sheet
+    @Environment(Store.self) private var store
+
+    func body(content: Content) -> some View {
+        content.sheet(isPresented: $isPresented) { sheet().environment(store) }
     }
 }
 
@@ -38,6 +51,8 @@ struct PlayerEpisodesSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var tmdb = TMDBLookup()
     @State private var selectedFlag: String?
+    /// The page of a long series shown (#1464); nil for the one with the episode playing.
+    @State private var page: Int?
     /// The same 倒序 as the video's page.
     @AppStorage("episodesReversed") private var reversesEpisodes = false
     /// The viewer chose an episode here: the sheet closes once it plays.
@@ -93,35 +108,44 @@ struct PlayerEpisodesSheet: View {
         let current = playing.historyContext?.episode(in: episodes)
         let flag = selectedFlag.flatMap { flags.contains($0) ? $0 : nil } ?? current?.flag ?? flags.first ?? ""
         let items = episodes.filter { $0.flag == flag }
+        // A long series in pages of 50 or 100, opening at the one with the episode playing (#1464).
+        let pages = EpisodePages.pages(count: items.count)
+        let index = current.flatMap { current in items.firstIndex { $0.id == current.id } }
+        let shownPage = pages.isEmpty ? nil : min(page ?? EpisodePages.page(holding: index, in: pages), pages.count - 1)
         // TMDB's stills when its season lines up with most of the episodes and it has pictures, as on the page. While
         // TMDB hasn't answered, tiles with the episodes' numbers, also as on the page, so its stills fade into the same
         // tiles: even the answer this device kept arrives a moment after the sheet opens, and rows turning into tiles
         // then drew every tile at a row's width, shrinking, over the others.
         let tiles = !tmdb.episodeTiles(items).isEmpty || (tmdbPending(catalog) && items.count <= 60)
-        return ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    header(catalog, count: items.count)
-                    if flags.count > 1 {
-                        SourceStrip(items: flags.map { .init(id: $0, name: $0.isEmpty ? L10n.text("Play") : $0) }, selection: flag) {
-                            selectedFlag = $0
-                        }
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                header(catalog, count: items.count)
+                if flags.count > 1 {
+                    SourceStrip(items: flags.map { .init(id: $0, name: $0.isEmpty ? L10n.text("Play") : $0) }, selection: flag) {
+                        selectedFlag = $0; page = nil
+                    }
+                    .contentMargins(.horizontal, 16, for: .scrollContent).scrollClipDisabled()
+                    .padding(.horizontal, -16)
+                }
+                if let shownPage {
+                    EpisodePageTabs(pages: pages, selection: shownPage, reversed: reversesEpisodes) { page = $0 }
                         .contentMargins(.horizontal, 16, for: .scrollContent).scrollClipDisabled()
                         .padding(.horizontal, -16)
-                    }
-                    if let error = store.episodeError {
-                        Label(error, systemImage: "exclamationmark.triangle.fill")
-                            .font(.footnote).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    grid(items, tiles: tiles, labels: catalog.labels, details: catalog.details, current: current?.id)
                 }
-                .padding(16)
+                if let error = store.episodeError {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                grid(shownPage.map { Array(items[pages[$0]]) } ?? items, tiles: tiles, labels: catalog.labels, details: catalog.details, current: current?.id)
             }
-            .onAppear { if let id = current?.id { proxy.scrollTo(id, anchor: .center) } }
-            // The layout changed under the episode playing (TMDB had nothing to show): back to it.
-            .onChange(of: tiles) { _, _ in if let id = current?.id { proxy.scrollTo(id, anchor: .center) } }
+            .padding(16)
         }
+        // At the episode playing, as the page's All sheet opens (#1173): `scrollTo` from onAppear came before the lazy
+        // grid was laid out and left a long series at episode 1 (#1380). A new layout under it (TMDB had nothing to
+        // show) or another line opens at it again.
+        .modifier(OpensAtEpisode(current?.id))
+        .id("\(flag)|\(tiles)|\(shownPage ?? -1)")
     }
 
     /// The title and how many episodes the line has, with 倒序 beside them as on the video's page.
@@ -149,16 +173,20 @@ struct PlayerEpisodesSheet: View {
         tmdb.phase == .looking || (tmdb.phase == .idle && TMDBLookup.applies(to: catalog.client.site))
     }
 
-    private func grid(_ items: [Episode], tiles showsStills: Bool, labels: [Episode.ID: String], details: [Episode.ID: String],
+    private func grid(_ items: [Episode], tiles showsStills: Bool, labels: [Episode.ID: String], details: [Episode.ID: EpisodeFileInfo.Detail],
                       current: Episode.ID?) -> some View {
         let stills = tmdb.episodes(items)
-        let titles = Dictionary(items.map { ($0.id, labels[$0.id] ?? EpisodeRow.title($0.name)) }, uniquingKeysWith: { first, _ in first })
+        let titles = Dictionary(items.map {
+            ($0.id, EpisodeLabels.displayLabel(labels[$0.id] ?? EpisodeRow.title($0.name)))
+        }, uniquingKeysWith: { first, _ in first })
         // 第1集, 01, 4K国语: small tiles. Longer titles: two-line cards. File names a card would cut short: a row
         // each, the whole name, because what tells two files of a film apart (HDR, the audio, the subtitles) is at the
         // end of the name, where a card's … was (#897).
         let short = (titles.values.map(\.count).max() ?? 0) <= 6
         let rows = !showsStills && !short && titles.contains { Self.overflowsCard($0.value, withDetail: details[$0.key] != nil) }
-        let minimum: CGFloat = showsStills ? Self.stillTile : short ? Self.shortTile : Self.longTile
+        // A Chinese or Japanese character is about twice as wide as a digit: 第307集 needs a wider tile than 01 (#3153).
+        let wide = short && titles.values.contains { $0.unicodeScalars.contains { $0.value >= 0x2E80 } }
+        let minimum: CGFloat = showsStills ? Self.stillTile : wide ? Self.wideShortTile : short ? Self.shortTile : Self.longTile
         let shown = reversesEpisodes ? items.reversed() : items
         let columns = rows ? [GridItem(.flexible(), alignment: .top)]
             : [GridItem(.adaptive(minimum: minimum), spacing: showsStills ? 12 : 8, alignment: .top)]
@@ -187,14 +215,17 @@ struct PlayerEpisodesSheet: View {
                 .contextMenu { if labels[episode.id] != nil { Text(episode.name) } }
             }
         }
+        .scrollTargetLayout()
         // Tiles that turn into rows or cards change at once: morphing, each tile shrank or grew across the others.
         .animation(nil, value: showsStills)
     }
 
+    // Landscape fits more columns than portrait, so adaptive() shrinks each one toward its minimum: 76pt cut a
+    // three-digit Chinese label to 第 3… (#3153). Labels in digits and Latin letters keep the small tile.
     #if os(macOS)
-    private static let stillTile: CGFloat = 180, shortTile: CGFloat = 84, longTile: CGFloat = 220
+    private static let stillTile: CGFloat = 180, shortTile: CGFloat = 84, wideShortTile: CGFloat = 96, longTile: CGFloat = 220
     #else
-    private static let stillTile: CGFloat = 160, shortTile: CGFloat = 76, longTile: CGFloat = 220
+    private static let stillTile: CGFloat = 160, shortTile: CGFloat = 76, wideShortTile: CGFloat = 96, longTile: CGFloat = 220
     #endif
 
     /// Whether a card at its narrowest shows less than the whole title: one line above the file's detail, two without
@@ -216,11 +247,28 @@ struct PlayerEpisodesSheet: View {
     }
 }
 
+/// The pages of a long series (#1464) as a row of tabs, in the list's order: 1–50, 51–100…
+struct EpisodePageTabs: View {
+    let pages: [Range<Int>]
+    let selection: Int
+    /// 倒序: the last page first.
+    let reversed: Bool
+    let select: (Int) -> Void
+
+    var body: some View {
+        let order = reversed ? Array(pages.indices.reversed()) : Array(pages.indices)
+        SourceStrip(items: order.map { .init(id: String($0), name: EpisodePages.title(pages[$0])) }, selection: String(selection)) {
+            if let index = Int($0) { select(index) }
+        }
+        .accessibilityIdentifier("episodes.pages")
+    }
+}
+
 /// An episode without TMDB's still: the page's tile (iPhone watch page), the one playing filled with the accent.
 private struct EpisodeCell: View {
     let title: String
-    /// Resolution and size from the file name (4K · 5.2G), under the title.
-    let detail: String?
+    /// Resolution and size from the file name (4K · 5.2G), or its badges, under the title.
+    let detail: EpisodeFileInfo.Detail?
     let current: Bool
     let loading: Bool
     let compact: Bool
@@ -240,7 +288,7 @@ private struct EpisodeCell: View {
                 Text(whole ? Self.breakable(title) : title).lineLimit(whole ? 4 : compact || detail != nil ? 1 : 2)
                     .multilineTextAlignment(compact ? .center : .leading)
                     .fixedSize(horizontal: false, vertical: whole)
-                if let detail { EpisodeFileDetail(text: detail) }
+                if let detail { EpisodeFileDetail(detail: detail) }
             }
         }
         .font(.subheadline.weight(current ? .semibold : .regular))

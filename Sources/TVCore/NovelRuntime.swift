@@ -14,6 +14,8 @@ import WebKit
 /// NovelStore and NovelHTTP, whichever runtime runs them.
 public actor NovelRuntime {
     public static let shared = NovelRuntime()
+    /// What the engine's requests say they are (engine.js `UA`): a phone's browser.
+    public static let userAgent = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
     /// Shared runtimes for searching: as many as searches run at once (NovelBooks fans out 16 at a time).
     static let poolSize = 16
     /// Runtimes kept for reading, one per source.
@@ -68,6 +70,36 @@ public actor NovelRuntime {
         let value = try await readingCall(source, "content", [Self.object(book), Self.object(chapter), next.map(Self.object) ?? NSNull()], budget: 45) as? [String: Any]
         let content = try decode(NovelContent.self, value)
         return NovelContent(title: content.title.isEmpty ? chapter.title : content.title, paragraphs: content.paragraphs)
+    }
+
+    /// Where an audio source's chapter plays from (#1130): the sound's address and the headers it wants.
+    public func audio(_ source: NovelSource, book: NovelBook, chapter: NovelChapter) async throws -> NovelAudio {
+        try decode(NovelAudio.self, try await readingCall(source, "audio", [Self.object(book), Self.object(chapter)], budget: 45))
+    }
+
+    // MARK: Signing in (Legado's SourceLoginDialog), in the source's reading runtime
+
+    public func signInForm(_ source: NovelSource) async throws -> NovelSignInForm {
+        try decode(NovelSignInForm.self, try await readingCall(source, "loginForm", [], budget: 30))
+    }
+
+    /// Keeps the form's values as the source's login info and runs its login script.
+    public func signIn(_ source: NovelSource, values: [String: String]) async throws -> NovelSignInOutcome {
+        try decode(NovelSignInOutcome.self, try await readingCall(source, "login", [values], budget: 60))
+    }
+
+    /// A form button's script, with the form's values.
+    public func signInAction(_ source: NovelSource, values: [String: String], action: String) async throws -> NovelSignInOutcome {
+        try decode(NovelSignInOutcome.self, try await readingCall(source, "loginAction", [values, action], budget: 60))
+    }
+
+    /// The cookies a sign-in on the source's website left (`name=value; …`), for its requests from now on.
+    public func keepSignInCookies(_ source: NovelSource, page: String, cookies: String) async throws {
+        _ = try await readingCall(source, "keepCookies", [page, cookies], budget: 10)
+    }
+
+    public func signOut(_ source: NovelSource) async throws {
+        _ = try await readingCall(source, "logout", [], budget: 10)
     }
 
     /// Drops a source's reading runtime and what it keeps in memory, e.g. after its list was updated or removed.
@@ -402,7 +434,12 @@ final class NovelHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             return Self.reply(["code": 0, "failed": "Not a web address: \(String((options["url"] as? String ?? "").prefix(200)))"])
         }
         let timeout = min(30, max(1, (options["timeout"] as? Double ?? 15000) / 1000))
-        var request = URLRequest(url: url, timeoutInterval: timeout)
+        // Ximalaya's retired track list goes to the one still answering; pages past an album's end need no request.
+        if let answer = XimalayaAudio.localAnswer(requested: url) {
+            return Self.reply(["url": url.absoluteString, "code": 200, "headers": ["content-type": "application/json"], "base64": answer.base64EncodedString(), "cookies": [:]])
+        }
+        let target = XimalayaAudio.request(for: url) ?? url
+        var request = URLRequest(url: target, timeoutInterval: timeout)
         let method = (options["method"] as? String ?? "GET").uppercased()
         request.httpMethod = method
         for (field, value) in options["headers"] as? [String: Any] ?? [:] {
@@ -425,10 +462,13 @@ final class NovelHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         guard let response = result.1 as? HTTPURLResponse else { return Self.reply(["code": 0, "failed": "Network request to \(url.host ?? "") failed"]) }
         var headers: [String: String] = [:]
         for (name, value) in response.allHeaderFields { headers["\(name)".lowercased()] = "\(value)" }
-        let final = response.url ?? url
+        // A rewritten request answers as the address the source asked for, which its rules may read (`baseUrl`).
+        let final = target == url ? response.url ?? url : url
         var cookies: [String: String] = [:]
         for cookie in session.configuration.httpCookieStorage?.cookies(for: final) ?? [] { cookies[cookie.name] = cookie.value }
-        return Self.reply(["url": final.absoluteString, "code": response.statusCode, "headers": headers, "base64": (result.0 ?? Data()).base64EncodedString(), "cookies": cookies])
+        var body = result.0 ?? Data()
+        if response.statusCode == 200, let adapted = XimalayaAudio.adapt(body, requested: url) { body = adapted }
+        return Self.reply(["url": final.absoluteString, "code": response.statusCode, "headers": headers, "base64": body.base64EncodedString(), "cookies": cookies])
     }
 
     private static func reply(_ value: [String: Any]) -> String {
@@ -439,8 +479,13 @@ final class NovelHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 /// Sources' variables, logins, caches and saved cookies, per source, on disk (Profiles/<hash>.json).
 final class NovelStore: @unchecked Sendable {
     static let shared = NovelStore()
+    /// A source's login info (its sign-in form: account, password…) is kept in the Keychain, not in its profile file.
+    static let loginKey = "login:info"
+    nonisolated(unsafe) static var logins: any SubtitleCredentialStore = KeychainSubtitleCredentials(service: "com.jo32.yingxia.novel-logins")
     private let lock = NSLock()
     private var values: [String: [String: String]] = [:]
+    /// Sources whose login info was read from the Keychain: only when asked for, not on every source's first call.
+    private var loginsRead: Set<String> = []
     private let writer = DispatchQueue(label: "novel.store")
 
     private static func file(_ source: String) -> URL {
@@ -456,12 +501,21 @@ final class NovelStore: @unchecked Sendable {
             if values[source] == nil {
                 values[source] = (try? Data(contentsOf: Self.file(source))).flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
             }
+            if key == Self.loginKey, loginsRead.insert(source).inserted, let info = Self.logins.values(for: source)["info"] {
+                values[source]?[key] = info
+            }
             switch request["op"] as? String {
             case "get": return values[source]?[key] ?? ""
             case "set": values[source]?[key] = request["value"] as? String ?? ""
             default: values[source]?.removeValue(forKey: key)
             }
-            let snapshot = values[source] ?? [:], file = Self.file(source)
+            if key == Self.loginKey {
+                let info = values[source]?[key] ?? ""
+                Self.logins.set(info.isEmpty ? [:] : ["info": info], for: source)
+                return nil
+            }
+            var snapshot = values[source] ?? [:], file = Self.file(source)
+            snapshot.removeValue(forKey: Self.loginKey)
             writer.async {
                 try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
                 if let data = try? JSONEncoder().encode(snapshot) { try? data.write(to: file, options: .atomic) }
@@ -481,8 +535,10 @@ final class NovelStore: @unchecked Sendable {
     private var view: WKWebView?
     private var finished: CheckedContinuation<Void, Never>?
     private var loaded = false
+    /// The HTTP status of the page the view shows (the last one the main frame loaded); none for HTML handed in.
+    private var status: Int?
 
-    /// {url, html, js, ua, headers, jar, timeout (s), challenge} → {content, url} or {failed}
+    /// {url, html, js, ua, headers, jar, timeout (s), challenge} → {content, url, code} or {failed}
     static func run(_ options: [String: Any]) async -> [String: Any] {
         await NovelWebView().load(options)
     }
@@ -533,7 +589,9 @@ final class NovelStore: @unchecked Sendable {
         // A check's own scripts may still be setting cookies once the page is there.
         if challenge { try? await Task.sleep(for: .milliseconds(1500)) }
         for cookie in await store.allCookies() { NovelHTTP.shared.keep(cookie, jar: jar) }
-        return ["content": content, "url": view.url?.absoluteString ?? address?.absoluteString ?? ""]
+        var answer: [String: Any] = ["content": content, "url": view.url?.absoluteString ?? address?.absoluteString ?? ""]
+        if let status { answer["code"] = status }
+        return answer
     }
 
     static func isChallenge(_ html: String) -> Bool {
@@ -554,6 +612,11 @@ final class NovelStore: @unchecked Sendable {
         finished?.resume(); finished = nil
     }
 
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void) {
+        if navigationResponse.isForMainFrame, let response = navigationResponse.response as? HTTPURLResponse { status = response.statusCode }
+        decisionHandler(.allow)
+    }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { finish() }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { finish() }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { finish() }

@@ -2,11 +2,11 @@ import Foundation
 import Testing
 @testable import TVCore
 
-/// A Legado book source list is recognised as one (and only text sources are kept); other JSON is not.
+/// A Legado book source list is recognised as one (text and audio sources are kept, image and file ones not); other JSON is not.
 @Test func novelSourceListIsRecognised() throws {
     let list = """
     [{"bookSourceUrl":"https://a.example","bookSourceName":"A","bookSourceGroup":"精品","searchUrl":"/s?q={{key}}","ruleSearch":{"bookList":"class.item"}},
-     {"bookSourceUrl":"https://b.example","bookSourceName":"B","bookSourceType":1,"searchUrl":"/s","ruleSearch":{}},
+     {"bookSourceUrl":"https://b.example","bookSourceName":"B","bookSourceType":2,"searchUrl":"/s","ruleSearch":{}},
      {"bookSourceUrl":"https://c.example","bookSourceName":"C","enabled":false,"exploreUrl":"玄幻::/c/1","ruleToc":{}},
      {"bookSourceUrl":"https://a.example","bookSourceName":"A again","searchUrl":"/s","ruleSearch":{}}]
     """
@@ -38,6 +38,19 @@ import Testing
     #expect(hits.count == 2)
     #expect(hits[0].book.name == "凡人修仙传")
     #expect(hits[0].books.map(\.sourceKey) == ["s1", "s2"])
+}
+
+/// A search over a few hundred sources: every answer is merged on the main thread, so it must stay quick as results pile up.
+@Test func novelSearchMergesManyAnswersQuickly() {
+    var hits: [NovelSearchHit] = []
+    let started = Date()
+    for source in 0..<300 {
+        let books = (0..<20).map { NovelBook(sourceKey: "s\(source)", url: "/\(source)/\($0)", name: "第\((source * 7 + $0) % 1000)本 斗破苍穹", author: "天蚕土豆") }
+        NovelBooks.merge(books, into: &hits, keyword: "斗破苍穹")
+    }
+    #expect(hits.count == 1000)
+    #expect(hits.allSatisfy { Set($0.books.map(\.sourceKey)).count == $0.books.count })
+    #expect(Date().timeIntervalSince(started) < 10)
 }
 
 @Test func novelCoverCarriesItsHeaders() {
@@ -81,4 +94,15 @@ import Testing
     #expect(offers.map(\.address.absoluteString) == ["https://lists.example/sources/b778.json", "https://lists.example/sources/71e5.json",
                                                      "https://lists.example/sources/rel.json"])
     #expect(NovelSourceIndex.offers(inPage: Data(#"{"sites":[]}"#.utf8), origin: URL(string: "https://x")!).isEmpty)
+}
+
+/// A list's own name (#1099): lists saved before it had one still load, and rows use the name over the address's.
+@Test func novelSourceListsKeepTheirOwnName() throws {
+    let saved = Data(#"[{"address":"https://example.com/shu/yuan.json","count":3,"updated":0}]"#.utf8)
+    var list = try #require(try JSONDecoder().decode([NovelSourceList].self, from: saved).first)
+    #expect(list.name == nil)
+    #expect(NovelSources.title(of: list) == "example.com · yuan")
+    list.name = "王二小"
+    let again = try JSONDecoder().decode(NovelSourceList.self, from: JSONEncoder().encode(list))
+    #expect(NovelSources.title(of: again) == "王二小")
 }

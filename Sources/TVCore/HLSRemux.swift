@@ -148,11 +148,19 @@ public enum HLSRemux {
         var media: [Int: Data] = [:]
     }
 
+    static let unreadableAudioMessage = "no usable audio configuration in live segment"
+
+    /// Whether `repackage` refused a segment for `requireSourceAudio`.
+    static func unreadableAudio(_ error: Error) -> Bool {
+        if case TVError.unsupported(let message) = error { return message == unreadableAudioMessage }
+        return false
+    }
+
     /// Repackages one segment's bytes: the picture (H.264 or HEVC) and the first audio, copied when Apple devices
     /// decode it, else converted (`RemuxPlan.videoTrack`): 4:2:2 or deeper-than-10-bit HEVC is re-encoded to 4:2:0
     /// Main10, so an iPhone that lists the track but shows no picture gets one. An HDR picture is tone mapped to SDR
     /// when `device` shows no HDR. Times stay the segment's own, so segments line up as they did.
-    static func repackage(_ data: Data, device: RemuxPlan.Device = .init()) throws -> Output {
+    static func repackage(_ data: Data, device: RemuxPlan.Device = .init(), requireSourceAudio: Bool = false) throws -> Output {
         RemuxSession.installLog()
         let memory = MemoryMedia(data)
         let context = Unmanaged.passUnretained(memory).toOpaque()
@@ -163,6 +171,7 @@ public enum HLSRemux {
         defer { tvm_close(input) }
         var output = Output(format: String(cString: tvm_format(input)), bytes: data.count)
         var video: TVMTrack?, audio: TVMTrack?
+        var hasSourceAudio = false
         for index in 0..<tvm_stream_count(input) {
             var raw = TVMStream()
             guard tvm_stream(input, index, &raw) == 0 else { continue }
@@ -187,10 +196,12 @@ public enum HLSRemux {
                 output.height = track.height > 0 ? track.height : Int(raw.height)
                 // BT.709 once tone mapped.
                 output.transfer = track.toneMap ? 1 : Int(raw.colorTransfer)
-            } else if raw.kind == Int32(TVMKindAudio), audio == nil, raw.channels > 0 {
+            } else if raw.kind == Int32(TVMKindAudio) {
+                hasSourceAudio = true
+                guard audio == nil, raw.channels > 0, !requireSourceAudio || raw.sampleRate > 0 else { continue }
                 let copy = ["aac", "ac3", "eac3"].contains(codec)
                 audio = TVMTrack(stream: index, mode: Int32(copy ? TVMModeCopy : TVMModeAAC), bitRate: 192_000,
-                                 channels: raw.channels >= 6 ? 6 : raw.channels == 1 ? 1 : 2, dolbyVision: 0, toneMap: 0, width: 0, height: 0,
+                                 channels: raw.channels >= 6 && RemuxPlan.surroundAAC ? 6 : raw.channels == 1 ? 1 : 2, dolbyVision: 0, toneMap: 0, width: 0, height: 0,
                                  deinterlace: 0)
                 output.audio = copy ? codec : "aac"
                 output.audioConverted = !copy
@@ -198,6 +209,9 @@ public enum HLSRemux {
             }
         }
         guard let video else { throw TVError.unsupported("no H.264 or HEVC picture in \(output.format)") }
+        if requireSourceAudio, hasSourceAudio, audio == nil {
+            throw TVError.unsupported(unreadableAudioMessage)
+        }
         var tracks = [video] + (audio.map { [$0] } ?? [])
         guard let cursor = tvm_cursor_create(input, &tracks, Int32(tracks.count), RemuxSession.offset) else {
             throw TVError.unsupported("remux cursor")
@@ -292,8 +306,11 @@ final class HLSRemuxSession: SegmentedStream, @unchecked Sendable {
         let began = Date()
         var source = url
         var (text, address) = try await playlist(url, headers: headers, network: network)
+        var variants = 1
         if text.contains("#EXT-X-STREAM-INF") {
-            guard let variant = HLS.variants(text, base: address).max(by: { $0.bandwidth < $1.bandwidth }) else {
+            let listed = HLS.variants(text, base: address)
+            variants = listed.count
+            guard let variant = listed.max(by: { $0.bandwidth < $1.bandwidth }) else {
                 throw TVError.unsupported("no variant")
             }
             source = variant.url
@@ -319,7 +336,8 @@ final class HLSRemuxSession: SegmentedStream, @unchecked Sendable {
         // AVPlayer first sees the playlist made so far: read again now, it would list segments that came out while
         // these were fetched, and start with one of them, not yet made (57 s to the picture from a slow server).
         session.lock.withLock { session.refreshed = Date() }
-        Diagnostics.shared.record(.info, "remux", "hls open host=\(address.host() ?? "-") segments=\(segments.count) live=\(live) audio=\(first.audio ?? "-") size=\(first.width)x\(first.height) transfer=\(first.transfer) hdr=\(device.hdr) sdr=\(first.toneMapped) deinterlaced=\(first.deinterlaced) discontinuities=\(segments.filter(\.discontinuity).count) ms=\(Int(Date().timeIntervalSince(began) * 1000))")
+        // The codecs name the picture's profile and level, which tells a picture a device can't decode (#2737).
+        Diagnostics.shared.record(.info, "remux", "hls open host=\(address.host() ?? "-") segments=\(segments.count) live=\(live) audio=\(first.audio ?? "-") size=\(first.width)x\(first.height) transfer=\(first.transfer) hdr=\(device.hdr) sdr=\(first.toneMapped) deinterlaced=\(first.deinterlaced) discontinuities=\(segments.filter(\.discontinuity).count) codecs=\(session.codecs(first) ?? "-") variants=\(variants) bytes=\(first.bytes)/\(String(format: "%.1f", segments[probe].duration))s ms=\(Int(Date().timeIntervalSince(began) * 1000))")
         return session
     }
 
@@ -347,7 +365,7 @@ final class HLSRemuxSession: SegmentedStream, @unchecked Sendable {
         if audio {
             lines.append("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Audio\",DEFAULT=YES,AUTOSELECT=YES,URI=\"1.m3u8\"")
         }
-        var attributes = ["BANDWIDTH=\(seconds > 0 ? Int(Double(first.bytes) * 8 / seconds * 1.5) : 8_000_000)"]
+        var attributes = ["BANDWIDTH=\(Self.bandwidth(bytes: first.bytes, seconds: seconds, width: first.width, height: first.height))"]
         // Codecs are named only when one picture runs throughout: an inserted advert can bring another.
         if !discontinuous, let codecs = codecs(first) { attributes.append("CODECS=\"\(codecs)\"") }
         if first.width > 0 { attributes.append("RESOLUTION=\(first.width)x\(first.height)") }
@@ -356,6 +374,16 @@ final class HLSRemuxSession: SegmentedStream, @unchecked Sendable {
         lines.append("#EXT-X-STREAM-INF:" + attributes.joined(separator: ","))
         lines.append("0.m3u8")
         master = lines.joined(separator: "\n") + "\n"
+    }
+
+    /// The bits a second the variant declares. One segment says little: a 4K episode's first ten seconds (titles over a
+    /// still picture) came to 1.2 Mbps and its later segments to 17 (#3509). AVPlayer rejects segments that far over the
+    /// declared rate ("Segment exceeds specified bandwidth for variant"), stalls and fetches them again, and the picture
+    /// stopped and started over and over. So the picture's size sets a floor: 3 bits per pixel a second, 25 Mbps at 4K,
+    /// 6 at 1080p.
+    static func bandwidth(bytes: Int, seconds: Double, width: Int, height: Int) -> Int {
+        guard seconds > 0 else { return max(8_000_000, width * height * 3) }
+        return max(Int(Double(bytes) * 8 / seconds * 1.5), width * height * 3)
     }
 
     private func codecs(_ first: HLSRemux.Output) -> String? {

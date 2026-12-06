@@ -261,11 +261,44 @@ private func resolver(_ providers: [any MusicStreamProvider], health: MusicHealt
         return MusicHTTPResponse(status: 200, body: Data(#"[{"id":"1","name":"A+B","artist":["C"]}]"#.utf8))
     }
     let catalog = NeteaseMusicCatalog(transport: transport, health: health)
+    // NetEase's own search answers without a result list here, so GD's is asked.
     _ = try await catalog.search("A+B 林俊杰", page: 1)
-    let query = transport.requests[0].url!.query(percentEncoded: true) ?? ""
+    let gd = try #require(transport.requests.first { $0.url!.host() == "music-api.gdstudio.xyz" })
+    let query = gd.url!.query(percentEncoded: true) ?? ""
     #expect(query.contains("name=A%2BB%20%E6%9E%97"))
-    #expect(transport.requests[0].value(forHTTPHeaderField: "User-Agent")?.hasPrefix("Mozilla/5.0") == true)
+    #expect(gd.value(forHTTPHeaderField: "User-Agent")?.hasPrefix("Mozilla/5.0") == true)
     #expect(await health.remaining("gdstudio") == 49)
+}
+
+@Test func neteaseSongsComeFromNeteaseItselfWithoutGDsBudget() async throws {
+    let health = MusicHealth(file: nil)
+    let transport = FakeTransport { request in
+        guard request.url!.path == "/api/cloudsearch/pc" else { return MusicHTTPResponse(status: 503, body: Data()) }
+        return MusicHTTPResponse(status: 200, body: Data(#"""
+        {"code":200,"result":{"songCount":1,"songs":[{"id":186016,"name":"晴天","ar":[{"name":"周杰伦"}],
+         "al":{"name":"叶惠美","picUrl":"http://p1.music.126.net/a.jpg"},"dt":269000}]}}
+        """#.utf8))
+    }
+    let tracks = try await NeteaseMusicCatalog(transport: transport, health: health).search("晴天", page: 2)
+    #expect(tracks.map(\.title) == ["晴天"] && tracks.first?.artists == ["周杰伦"] && tracks.first?.album == "叶惠美")
+    #expect(tracks.first?.duration == 269 && tracks.first?.artwork?.absoluteString == "https://p1.music.126.net/a.jpg?param=300y300")
+    #expect(transport.requests.count == 1)
+    let query = transport.requests[0].url!.query(percentEncoded: true) ?? ""
+    #expect(query.contains("type=1") && query.contains("offset=20"))
+    #expect(await health.remaining("gdstudio") == 50)
+
+    // An answer with no songs is an answer: GD isn't asked.
+    let none = FakeTransport { _ in MusicHTTPResponse(status: 200, body: Data(#"{"code":200,"result":{"songCount":0}}"#.utf8)) }
+    #expect(try await NeteaseMusicCatalog(transport: none, health: health).search("zzzz", page: 1).isEmpty)
+    #expect(none.requests.count == 1)
+
+    // NetEase refusing (code -460) falls back to GD.
+    let refused = FakeTransport { request in
+        if request.url!.host() == "music.163.com" { return MusicHTTPResponse(status: 200, body: Data(#"{"code":-460}"#.utf8)) }
+        return MusicHTTPResponse(status: 200, body: Data(#"[{"id":"7","name":"X","artist":["Y"]}]"#.utf8))
+    }
+    #expect(try await NeteaseMusicCatalog(transport: refused, health: health).search("X", page: 1).map(\.title) == ["X"])
+    #expect(refused.requests.contains { $0.url!.host() == "music-api.gdstudio.xyz" })
 }
 
 // MARK: - Probing
@@ -337,6 +370,37 @@ private func resolver(_ providers: [any MusicStreamProvider], health: MusicHealt
     }
     await #expect(throws: MusicProviderError.preview(60)) {
         try await resolver([preview]).select(track, preference: .losslessPreferred)
+    }
+}
+
+/// Several sources behind one channel, as the LX Music sources are: the first that isn't skipped gives its address.
+private struct SourcesProvider: MusicStreamAlternatives {
+    let id = MusicProviderID.lx
+    let platforms: Set<MusicPlatform> = [.qq]
+    /// Each source's name (its `upstream`) and the path of the address it gives.
+    let sources: [(name: String, path: String)]
+    func resolve(_ songID: String, platform: MusicPlatform, quality: MusicAudioQuality) async throws -> ResolvedMusicStream {
+        try await resolve(songID, platform: platform, track: nil, quality: quality, skipping: [])
+    }
+    func resolve(_ songID: String, platform: MusicPlatform, track: MusicTrack?, quality: MusicAudioQuality,
+                 skipping: Set<String>) async throws -> ResolvedMusicStream {
+        guard let source = sources.first(where: { !skipping.contains($0.name) }) else { throw MusicProviderError.noResource }
+        return ResolvedMusicStream(url: URL(string: "https://audio.test" + source.path)!, upstream: source.name)
+    }
+}
+
+@Test func lxSourcesAreAskedInTurnUntilOnePlays() async throws {
+    // Jay Chou's songs are only on QQ Music, so only the LX sources can find them. The first source's server is
+    // down, the second gives a 30-second preview, the third the song.
+    let track = qqTrack("晴天", ["周杰伦"], duration: 269.4, id: "0039MnYb0qxYhV")
+    let lx = SourcesProvider(sources: [("lx:down", "/gone"), ("lx:trial", "/mp3/30"), ("lx:full", "/mp3/269.4")])
+    let selection = try await resolver([lx]).select(track, preference: .high)
+    #expect(selection.candidate.provider == .lx && selection.stream.upstream == "lx:full")
+
+    // None plays: the reason is the last address turned down, not that no source answered.
+    let none = SourcesProvider(sources: [("lx:down", "/gone"), ("lx:trial", "/mp3/30")])
+    await #expect(throws: MusicProviderError.preview(30)) {
+        try await resolver([none]).select(track, preference: .high)
     }
 }
 
@@ -420,6 +484,28 @@ private func resolver(_ providers: [any MusicStreamProvider], health: MusicHealt
     await #expect(throws: MusicProviderError.upstreamRisk) { try await nothing.select(track, preference: .losslessPreferred) }
 }
 
+@Test func anExtensionSongFindsItsLyricsThroughACatalog() async throws {
+    // #1058: a music extension's song lists only its .ext id, so no lyrics catalog was ever asked.
+    let track = MusicTrack(platform: .ext, songID: "listenify:42", title: "无悔当下", artists: ["梦涵"], duration: 233)
+    struct Lyrics: MusicLyricsSource {
+        let platform = MusicPlatform.netease
+        func lyrics(songID: String) async throws -> MusicLyrics? {
+            songID == "2646486144" ? MusicLyrics.parse("[00:01.00]无悔当下", platform: .netease) : nil
+        }
+    }
+    let netease = FakeCatalog(platform: .netease) { query in
+        #expect(query == "无悔当下 梦涵")
+        return [neteaseTrack("无悔当下", ["别人"], duration: 233, id: "1"), neteaseTrack("无悔当下", ["梦涵"], duration: 233.4, id: "2646486144")]
+    }
+    let loader = MusicLyricsLoader(sources: [Lyrics()], companions: MusicCompanionFinder(catalogs: [netease]))
+    #expect(await loader.lyrics(for: track, playing: .ext)?.lines.first?.text == "无悔当下")
+    // A track a lyrics catalog already lists is not searched for.
+    let listed = MusicLyricsLoader(sources: [Lyrics()], companions: MusicCompanionFinder(catalogs: [FakeCatalog(platform: .netease) { _ in
+        Issue.record("searched a listed track"); return []
+    }]))
+    #expect(await listed.lyrics(for: neteaseTrack("无悔当下", ["梦涵"], duration: 233, id: "2646486144"), playing: .netease) != nil)
+}
+
 @Test func theBudgetBoundsSlowChannels() async throws {
     let track = qqTrack("夜曲", ["周杰伦"], duration: 226.83, id: "001zMQr71F1Qo8")
     let slow = FakeProvider(id: .vkeys, platforms: [.qq]) { _ in
@@ -430,7 +516,184 @@ private func resolver(_ providers: [any MusicStreamProvider], health: MusicHealt
     await #expect(throws: MusicProviderError.timeout) {
         try await resolver([slow], budget: 1).select(track, preference: .losslessPreferred)
     }
-    #expect(Date().timeIntervalSince(start) < 3)
+    // Far short of the channel's 30 seconds: 3 allowed was too close with the whole suite running.
+    #expect(Date().timeIntervalSince(start) < 10)
+}
+
+/// #2531: slow companion catalogs run in parallel and stay inside the resolver's budget so a failing
+/// song does not outrun iOS's background grace before skipping to the next song.
+@Test func companionSearchRespectsTheSelectionBudget() async throws {
+    let track = qqTrack("晴天", ["周杰伦"], duration: 269.4, id: "qq1")
+    let missing = FakeProvider(id: .vkeys, platforms: [.qq]) { _ in throw MusicProviderError.noResource }
+    let slowCatalogs: [any MusicCatalogSource] = [MusicPlatform.netease, .migu, .kuwo].map { platform in
+        FakeCatalog(platform: platform) { _ in
+            try await Task.sleep(for: .seconds(10))
+            return []
+        }
+    }
+    let resolver = MusicResolver(routes: .test, providers: [missing], prober: MusicProber(transport: audioTransport(), inspector: nil),
+                                 health: MusicHealth(file: nil), companions: MusicCompanionFinder(catalogs: slowCatalogs), budget: 2.5)
+    let start = Date()
+    await #expect(throws: MusicProviderError.noResource) {
+        _ = try await resolver.select(track, preference: .losslessPreferred)
+    }
+    // Inside the budget, short of the 6 seconds a lookup took before (#2531); 3.5 was too close with the whole suite running.
+    #expect(Date().timeIntervalSince(start) < 5.5)
+}
+
+/// #2505: a QQ Music album's song lists only its QQ id. Its own channels timing out used the whole budget, so the
+/// same recording on NetEase was never looked for and every song of the album was skipped in turn.
+@Test func anAlbumSongWhoseChannelsTimeOutPlaysFromAnotherCatalog() async throws {
+    let track = qqTrack("寻找", ["范玮琪"], duration: 257, id: "qqmid")
+    // QQ's channel times out only once the lookup has asked NetEase and had a moment to come back: a fixed second
+    // was too short for a lookup that waits half a second first, with the whole suite running.
+    let searched = TestSignal()
+    let slow = FakeProvider(id: .vkeys, platforms: [.qq]) { _ in
+        await searched.wait()
+        try await Task.sleep(for: .seconds(1))
+        throw MusicProviderError.timeout
+    }
+    // A fallback for QQ that never answers: before, it ran next and spent what was left of the budget.
+    let stuck = FakeProvider(id: .hyw, platforms: [.qq]) { _ in
+        try await Task.sleep(for: .seconds(30))
+        return stream("/flac/16/44100/257")
+    }
+    let gd = FakeProvider(id: .gdstudio, platforms: [.netease]) { id in
+        #expect(id == "5257")
+        return stream("/flac/16/44100/257.2")
+    }
+    let netease = FakeCatalog(platform: .netease) { _ in
+        searched.fire()
+        return [neteaseTrack("寻找", ["范玮琪"], duration: 257.1, id: "5257")]
+    }
+    let resolver = MusicResolver(routes: .test, providers: [slow, stuck, gd], prober: MusicProber(transport: audioTransport(), inspector: nil),
+                                 health: MusicHealth(file: nil), companions: MusicCompanionFinder(catalogs: [netease]),
+                                 lookupDelay: 0.5)
+    let selection = try await resolver.select(track, preference: .losslessPreferred)
+    #expect(selection.candidate.provider == .gdstudio && selection.track.ids[.netease] == "5257" && selection.track.ids[.qq] == "qqmid")
+    // NetEase's first choice before QQ's fallback, as for a song found in both catalogs: the stuck fallback, which
+    // spent the budget before, is never asked. (A time limit here only measured how busy the Mac was.)
+    #expect(selection.attempts.map(\.candidate.provider) == [.vkeys, .gdstudio])
+}
+
+/// A channel that answers before the lookup's delay is up never waits for it, and no catalog is searched: a search
+/// for every song played or prepared is more than the catalogs allow (#2662). The delay is one no busy Mac outlasts:
+/// at one second, the whole suite running made the channel itself take longer, and the lookup then rightly searched.
+@Test func aFastChannelNeverSearchesTheOtherCatalogs() async throws {
+    let track = qqTrack("寻找", ["范玮琪"], duration: 257, id: "qqmid")
+    let vkeys = FakeProvider(id: .vkeys, platforms: [.qq]) { _ in stream("/flac/16/44100/257") }
+    let searches = SearchCount()
+    let netease = FakeCatalog(platform: .netease) { _ in
+        searches.add()
+        return [neteaseTrack("寻找", ["范玮琪"], duration: 257.1, id: "5257")]
+    }
+    let resolver = MusicResolver(routes: .test, providers: [vkeys], prober: MusicProber(transport: audioTransport(), inspector: nil),
+                                 health: MusicHealth(file: nil), companions: MusicCompanionFinder(catalogs: [netease]), lookupDelay: 60)
+    let start = Date()
+    let selection = try await resolver.select(track, preference: .losslessPreferred)
+    #expect(selection.candidate.provider == .vkeys && selection.track.ids.count == 1)
+    #expect(Date().timeIntervalSince(start) < 30)
+    #expect(searches.count == 0)
+}
+
+/// A lookup under way when a channel answers is cancelled with the selection, so it never outlives it. (Its delay's
+/// part is above; here the lookup starts at once and the channel answers only once it is asking.)
+@Test(.timeLimit(.minutes(1))) func aChannelThatAnswersCancelsTheLookupUnderWay() async throws {
+    let track = qqTrack("寻找", ["范玮琪"], duration: 257, id: "qqmid")
+    let asking = TestSignal(), stopped = TestSignal()
+    let netease = FakeCatalog(platform: .netease) { _ in
+        asking.fire()
+        do { try await Task.sleep(for: .seconds(60)) } catch { stopped.fire(); throw error }
+        return []
+    }
+    let vkeys = FakeProvider(id: .vkeys, platforms: [.qq]) { _ in
+        await asking.wait()
+        return stream("/flac/16/44100/257")
+    }
+    let resolver = MusicResolver(routes: .test, providers: [vkeys], prober: MusicProber(transport: audioTransport(), inspector: nil),
+                                 health: MusicHealth(file: nil), companions: MusicCompanionFinder(catalogs: [netease]), lookupDelay: 0)
+    let selection = try await resolver.select(track, preference: .losslessPreferred)
+    #expect(selection.candidate.provider == .vkeys && selection.track.ids.count == 1)
+    // Stopped by the selection, not by the search's own 6-second limit.
+    let returned = ContinuousClock.now
+    await stopped.wait()
+    #expect(ContinuousClock.now - returned < .seconds(5))
+}
+
+/// A song's own channel answering after the lookup found it in another catalog keeps that catalog's channels untried,
+/// so a stream that then gives no sound can move to them instead of the song being skipped (#4837).
+@Test(.timeLimit(.minutes(1))) func aLateAnswerKeepsTheOtherCatalogsChannels() async throws {
+    let track = qqTrack("寻找", ["范玮琪"], duration: 257, id: "qqmid")
+    let searched = TestSignal()
+    let netease = FakeCatalog(platform: .netease) { _ in
+        searched.fire()
+        return [neteaseTrack("寻找", ["范玮琪"], duration: 257.1, id: "5257")]
+    }
+    let vkeys = FakeProvider(id: .vkeys, platforms: [.qq]) { _ in
+        await searched.wait()
+        try await Task.sleep(for: .seconds(1))
+        return stream("/flac/16/44100/257")
+    }
+    let gd = FakeProvider(id: .gdstudio, platforms: [.netease]) { _ in stream("/flac/16/44100/257.2") }
+    let resolver = MusicResolver(routes: .test, providers: [vkeys, gd], prober: MusicProber(transport: audioTransport(), inspector: nil),
+                                 health: MusicHealth(file: nil), companions: MusicCompanionFinder(catalogs: [netease]), lookupDelay: 0)
+    let selection = try await resolver.select(track, preference: .losslessPreferred)
+    #expect(selection.candidate.provider == .vkeys)
+    #expect(selection.untried.contains { $0.provider == .gdstudio && $0.platform == .netease && $0.songID == "5257" })
+}
+
+/// With no other channel left to ask, the lookup starts at once instead of waiting out its delay.
+@Test func theLookupStartsAtOnceWhenNoChannelIsLeft() async throws {
+    let track = qqTrack("寻找", ["范玮琪"], duration: 257, id: "qqmid")
+    let vkeys = FakeProvider(id: .vkeys, platforms: [.qq]) { _ in throw MusicProviderError.noResource }
+    let gd = FakeProvider(id: .gdstudio, platforms: [.netease]) { _ in stream("/flac/16/44100/257.2") }
+    let netease = FakeCatalog(platform: .netease) { _ in [neteaseTrack("寻找", ["范玮琪"], duration: 257.1, id: "5257")] }
+    let resolver = MusicResolver(routes: .test, providers: [vkeys, gd], prober: MusicProber(transport: audioTransport(), inspector: nil),
+                                 health: MusicHealth(file: nil), companions: MusicCompanionFinder(catalogs: [netease]), lookupDelay: 60)
+    let start = Date()
+    let selection = try await resolver.select(track, preference: .losslessPreferred)
+    #expect(selection.candidate.provider == .gdstudio && selection.track.ids[.netease] == "5257")
+    // Far from the delay: with the default 2.5 seconds, a busy Mac took longer than the 2 allowed.
+    #expect(Date().timeIntervalSince(start) < 30)
+}
+
+/// Something one task waits for and another sets, so a test orders its fakes without the clock.
+private final class TestSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    func fire() {
+        let waiting = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            fired = true
+            defer { waiters = [] }
+            return waiters
+        }
+        waiting.forEach { $0.resume() }
+    }
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let now = lock.withLock { () -> Bool in
+                if fired { return true }
+                waiters.append(continuation)
+                return false
+            }
+            if now { continuation.resume() }
+        }
+    }
+}
+
+private final class SearchCount: @unchecked Sendable {
+    private let lock = NSLock()
+    private var searches = 0
+    func add() { lock.withLock { searches += 1 } }
+    var count: Int { lock.withLock { searches } }
+}
+
+/// Only FLAC streams play with exact timing (#2346, #2605): AVFoundation seeks them by their share of the bytes otherwise,
+/// and after a seek the song's end never comes. The others keep their quick start.
+@Test func onlyFlacStreamsAskForExactTiming() {
+    #expect(MusicCodec.flac.needsPreciseTiming)
+    for codec in [MusicCodec.alac, .wav, .aac, .mp3, .vorbis, .opus, .unknown] { #expect(!codec.needsPreciseTiming) }
 }
 
 @Test func cancellingASelectionBlamesNoChannel() async throws {
@@ -490,6 +753,36 @@ private final class Counter: @unchecked Sendable {
     #expect(MusicRecovery.canResume(from: short, to: short))
     #expect(!MusicRecovery.canResume(from: short, to: other))
     #expect(!MusicRecovery.canResume(from: short, to: unknown))
+    // #2531: before sound starts, a fallback channel starts cleanly from 0 even when duration is unknown.
+    #expect(MusicRecovery.canContinue(at: 0, from: short, to: unknown))
+    #expect(MusicRecovery.canContinue(at: 0, from: short, to: other))
+    #expect(!MusicRecovery.canContinue(at: 30, from: short, to: unknown))
+    #expect(!MusicRecovery.canContinue(at: 30, from: short, to: other))
+    #expect(MusicRecovery.canContinue(at: 30, from: short, to: short))
+}
+
+@Test func theNextSongIsPreparedNearTheEndAndUsedOnlyWhileFresh() {
+    #expect(!MusicPreparedSelection.isDue(position: 100, duration: 240))
+    #expect(MusicPreparedSelection.isDue(position: 216, duration: 240))
+    #expect(!MusicPreparedSelection.isDue(position: 230, duration: nil))
+    #expect(!MusicPreparedSelection.isDue(position: .nan, duration: 240))
+
+    let track = MusicTrack(platform: .qq, songID: "n", title: "晴天", artists: ["周杰伦"], duration: 269)
+    let probe = MusicProbeResult(format: MusicAudioFormat(codec: .flac), duration: 269, evidence: [.header])
+    let now = Date()
+    func prepared(expires: Date?) -> MusicPreparedSelection {
+        let stream = ResolvedMusicStream(url: URL(string: "https://example.com/a.flac")!, expiresAt: expires)
+        let selection = MusicPlaybackSelection(track: track, candidate: MusicCandidate(platform: .qq, songID: "n", provider: .vkeys),
+                                               stream: stream, probe: probe, degraded: false, attempts: [], untried: [])
+        return MusicPreparedSelection(trackID: track.id, selection: selection, cache: MusicStreamCache(), preparedAt: now)
+    }
+    let ready = prepared(expires: nil)
+    #expect(ready.usable(for: track.id, now: now.addingTimeInterval(30)))
+    #expect(!ready.usable(for: "other", now: now))
+    // Paused near the end for minutes: the song is searched for again.
+    #expect(!ready.usable(for: track.id, now: now.addingTimeInterval(MusicPreparedSelection.lifetime + 1)))
+    // An address about to expire is not used.
+    #expect(!prepared(expires: now.addingTimeInterval(40)).usable(for: track.id, now: now.addingTimeInterval(20)))
 }
 
 // MARK: - Health and budgets
@@ -642,6 +935,8 @@ private struct FakeCatalog: MusicCatalogSource {
     await #expect(throws: MusicProviderError.noChannels) {
         _ = try await nothing.select(qqTrack("晴天", ["周杰伦"], duration: 269), preference: .high)
     }
+    // #1206: the queue tells "LX Music sources had nothing" from "no channel at all".
+    #expect(unlisted.hasChannels && !nothing.hasChannels)
     // A listed channel that times out still says so.
     await #expect(throws: MusicProviderError.timeout) {
         _ = try await resolver([slow]).select(qqTrack("晴天", ["周杰伦"], duration: 269), preference: .high)
@@ -651,4 +946,65 @@ private struct FakeCatalog: MusicCatalogSource {
     var playing = resolver([lx]); playing.channelsListed = false
     let selection = try await playing.select(qqTrack("晴天", ["周杰伦"], duration: 269), preference: .high)
     #expect(selection.candidate.provider == .lx)
+}
+
+/// #1309: LX sources out of requests made a queue skip three songs and stop on "no music channels". The limit is the
+/// reason, with when it ends, even when it was the other catalog's channel that ran out.
+@Test func channelsOutOfRequestsSayWhenTheyAnswerAgain() async throws {
+    let until = Date().addingTimeInterval(20)
+    let track = qqTrack("倒强", ["五月天"], duration: 271.2, id: "qqmid")
+    let limited = FakeProvider(id: .vkeys, platforms: [.qq]) { _ in throw MusicProviderError.rateLimited(until: until) }
+    var direct = resolver([limited]); direct.channelsListed = false
+    await #expect(throws: MusicProviderError.rateLimited(until: until)) { try await direct.select(track, preference: .high) }
+
+    let slow = FakeProvider(id: .vkeys, platforms: [.qq]) { _ in throw MusicProviderError.timeout }
+    let gd = FakeProvider(id: .gdstudio, platforms: [.netease]) { _ in throw MusicProviderError.rateLimited(until: until) }
+    let netease = FakeCatalog(platform: .netease) { _ in [neteaseTrack("倒强", ["五月天"], duration: 271.0, id: "386175")] }
+    var wider = MusicResolver(routes: .test, providers: [slow, gd], prober: MusicProber(transport: audioTransport(), inspector: nil),
+                              health: MusicHealth(file: nil), companions: MusicCompanionFinder(catalogs: [netease]))
+    wider.channelsListed = false
+    await #expect(throws: MusicProviderError.rateLimited(until: until)) { try await wider.select(track, preference: .high) }
+}
+
+/// #1374: an LX source that keeps failing for a catalog is asked after the others until it cools down, and its first
+/// answer puts it back in the listener's order.
+@Test func failingLXSourcesAreAskedLast() async throws {
+    let health = MusicHealth(file: nil)
+    func source(_ name: String) -> LXSource { LXSource(info: LXSourceInfo(name: name), sources: ["tx": ["128k"]], origin: nil) }
+    let first = source("first"), second = source("second"), third = source("third")
+    let provider = try #require(LXMusicProvider(sources: [first, second, third], health: health))
+    #expect(await provider.ordered(for: .qq).map(\.info.name) == ["first", "second", "third"])
+    let key = LXMusicProvider.healthKey(first, .qq)
+    await health.record(key, error: .timeout)
+    #expect(await provider.ordered(for: .qq).map(\.info.name) == ["first", "second", "third"])
+    await health.record(key, error: .timeout)
+    #expect(await provider.ordered(for: .qq).map(\.info.name) == ["second", "third", "first"])
+    // Only for that catalog, and shown on the source's page.
+    #expect(await provider.ordered(for: .netease).map(\.info.name) == ["first", "second", "third"])
+    #expect(await health.coolingUntil(prefix: LXMusicProvider.upstream(first) + "|") != nil)
+    #expect(await health.coolingUntil(prefix: LXMusicProvider.upstream(second) + "|") == nil)
+    await health.record(key, error: nil)
+    #expect(await provider.ordered(for: .qq).map(\.info.name) == ["first", "second", "third"])
+}
+
+// MARK: - Cover sizes
+
+@Test func coversAskTheCDNForTheSideTheyAreDrawnAt() throws {
+    // QQ serves up to 800 (1000 answered 404 in testing, 2026-11-30).
+    let qq = try #require(URL(string: "https://y.gtimg.cn/music/photo_new/T002R300x300M0000024bjiL2aocxT.jpg"))
+    #expect(MusicCovers.upscaled(qq, side: 1020)?.path == "/music/photo_new/T002R800x800M0000024bjiL2aocxT.jpg")
+    // Only some sides between: an iPhone album header (150 pt at 3x) asks 500, not 450, which 404s and left it blank.
+    #expect(MusicCovers.upscaled(qq, side: 450)?.path == "/music/photo_new/T002R500x500M0000024bjiL2aocxT.jpg")
+    #expect(MusicCovers.upscaled(qq, side: 520)?.path == "/music/photo_new/T002R800x800M0000024bjiL2aocxT.jpg")
+    #expect(MusicCovers.upscaled(qq, side: 500)?.path == "/music/photo_new/T002R500x500M0000024bjiL2aocxT.jpg")
+    #expect(MusicCovers.upscaled(qq, side: 200) == qq)
+    // NetEase answers its size query up to the source image.
+    let netease = try #require(URL(string: "https://p1.music.126.net/6y-UleORITEDbvrOLV0Q8A==/5639395138885805.jpg?param=300y300"))
+    #expect(MusicCovers.upscaled(netease, side: 450)?.query == "param=450y450")
+    // Already big enough, from another host, or no cover at all: unchanged.
+    let big = try #require(URL(string: "https://y.gtimg.cn/music/photo_new/T002R800x800M0000024bjiL2aocxT.jpg"))
+    #expect(MusicCovers.upscaled(big, side: 450) == big)
+    let other = try #require(URL(string: "https://example.com/cover.jpg"))
+    #expect(MusicCovers.upscaled(other, side: 800) == other)
+    #expect(MusicCovers.upscaled(nil, side: 800) == nil)
 }

@@ -88,6 +88,17 @@ jobs:
       - name: Package on-device runtime for iOS (build/AppleRuntime/iphoneos)
         run: Scripts/package-apple-runtime.sh ios
 
+      # 设备端 CPython 构建需要 autoconf（镜像未预装）。
+      # 已装则跳过（brew list 判存），没装才 brew install。
+      - name: Install autoconf (skip if present)
+        run: |
+          if brew list --versions "autoconf" >/dev/null 2>&1; then
+            echo "autoconf already installed: $(brew list --versions "autoconf")"
+          else
+            brew install "autoconf"
+          fi
+          autoconf --version
+
       # 设备端 CPython（BeeWare Python-Apple-support）：embed-apple-python.sh
       # 在构建期嵌入 build/ApplePython/iphoneos；缺了也能构建，但装机后
       # iOS 上没有 Python 源可用，故原版 IPA 必须带。

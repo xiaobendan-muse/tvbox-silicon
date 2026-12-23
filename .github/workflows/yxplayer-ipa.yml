@@ -29,6 +29,9 @@ jobs:
         with:
           xcode-version: latest-stable
 
+      - name: Install Metal toolchain (Xcode 26+ separate component)
+        run: xcodebuild -downloadComponent MetalToolchain
+
       - name: Set up JDK 19 (Temurin)
         uses: actions/setup-java@v4
         with:

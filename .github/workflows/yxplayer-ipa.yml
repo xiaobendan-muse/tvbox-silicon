@@ -101,12 +101,25 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
 
+      # Run 51306600788 died in this step with no compiler error in the log
+      # (output stopped, exit 65 ~15 min later): likely compiler processes
+      # killed under parallel load. Cache DerivedData and cap parallelism.
+      - name: Cache DerivedData
+        uses: actions/cache@v4
+        with:
+          path: build/DerivedData-ios
+          key: yxplayer-derived-${{ hashFiles('project.yml') }}-${{ github.sha }}
+          restore-keys: |
+            yxplayer-derived-${{ hashFiles('project.yml') }}-
+
       - name: Build TVBox-iOS (Release, unsigned, YXplayer identity)
         run: |
           xcodebuild -project TVBox.xcodeproj -scheme TVBox-iOS \
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build/DerivedData-ios \
+            -jobs 4 \
+            COMPILER_INDEX_STORE_ENABLE=NO \
             CODE_SIGNING_ALLOWED=NO \
             YINGXIA_APP_ID=com.feng.yxplayer \
             INFOPLIST_KEY_CFBundleDisplayName=YXplayer \

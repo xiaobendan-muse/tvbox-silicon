@@ -52,7 +52,7 @@ jobs:
       # 已装则跳过（brew list 判存），没装才 brew install。
       - name: Install XcodeGen and uv (skip if present)
         run: |
-          for tool in xcodegen uv; do
+          for tool in xcodegen uv autoconf; do
             if brew list --versions "$tool" >/dev/null 2>&1; then
               echo "$tool already installed: $(brew list --versions "$tool")"
             else

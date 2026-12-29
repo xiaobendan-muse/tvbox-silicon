@@ -1,6 +1,7 @@
 name: CI focused tests
 on:
-  workflow_dispatch:
+  push:
+    branches: [ci/multi-import-test]
 permissions:
   contents: read
 jobs:

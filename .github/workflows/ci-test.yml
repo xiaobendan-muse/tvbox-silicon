@@ -15,3 +15,9 @@ jobs:
           xcode-version: latest-stable
       - run: swift --version
       - run: swift test --filter 'pickedScriptsEachBecomeASubscription|importPlanMarksConflictsAgainstStoredAndEarlierPickedFiles|keepBothIsRefusedWhenItWouldRenameAFileTheSubscriptionUsesByName'
+  logic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift --version && swift ci-check.swift

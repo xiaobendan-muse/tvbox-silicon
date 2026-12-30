@@ -15,3 +15,9 @@ jobs:
           xcode-version: latest-stable
       - run: swift --version
       - run: swift test --filter 'musicExtensionRunsThroughTheRuntime'
+  logic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: node --check Sources/TVCore/ScriptAssets/music/prelude.js && node ci-music-mv-harness.js Sources/TVCore/ScriptAssets/music/prelude.js
